@@ -8,19 +8,37 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           channel: stable
+
+      - name: Create Android project
+        run: |
+          flutter create --platforms=android --org com.iptvil --project-name iptv_il .
+
+      - name: Configure Android TV
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          s = s.replace("<application", '''
+          <uses-permission android:name="android.permission.INTERNET"/>
+          <uses-feature android:name="android.software.leanback" android:required="false"/>
+          <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+          <application android:usesCleartextTraffic="true"
+          ''', 1)
+          s = s.replace('android:label="iptv_il"', 'android:label="IPTV IL"')
+          s = s.replace('<category android:name="android.intent.category.LAUNCHER"/>', '<category android:name="android.intent.category.LAUNCHER"/><category android:name="android.intent.category.LEANBACK_LAUNCHER"/>')
+          p.write_text(s)
+          PY
 
       - name: Install dependencies
         run: flutter pub get
@@ -33,4 +51,3 @@ jobs:
         with:
           name: IPTV-IL-v3
           path: build/app/outputs/flutter-apk/app-release.apk
-concurrency: 
