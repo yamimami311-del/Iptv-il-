@@ -1,7 +1,7 @@
 name: iptv_il
-description: IPTV Android TV Player
+description: Advanced IPTV Android TV Player
 publish_to: 'none'
-version: 3.0.0+1
+version: 3.1.0+2
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -16,7 +16,11 @@ dependencies:
   http: ^1.2.2
   shared_preferences: ^2.3.2
   flutter_secure_storage: ^9.2.2
-  video_player: ^2.9.2
+
+  media_kit: ^1.1.11
+  media_kit_video: ^1.2.5
+  media_kit_libs_video: ^1.0.5
+
   cached_network_image: ^3.4.1
   wakelock_plus: ^1.2.8
   xml: ^6.5.0
