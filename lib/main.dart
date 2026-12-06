@@ -1,43 +1,64 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:http/http.dart' as http;
-import 'package:video_player/video_player.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+const storage = FlutterSecureStorage();
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const IPTVApp());
+  MediaKit.ensureInitialized();
+  runApp(MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData.dark(useMaterial3: true),
+    home: const Login(),
+  ));
 }
 
-class IPTVApp extends StatelessWidget {
-  const IPTVApp({super.key});
+class Api {
+  final String host, user, pass;
+  Api(this.host, this.user, this.pass);
 
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      title: 'IPTV IL',
-      theme: ThemeData.dark(useMaterial3: true),
-      home: const LoginPage(),
+  Future<dynamic> get(String action,
+      [Map<String, String> extra = const {}]) async {
+    final uri = Uri.parse('$host/player_api.php').replace(
+      queryParameters: {
+        'username': user,
+        'password': pass,
+        if (action.isNotEmpty) 'action': action,
+        ...extra
+      },
     );
+    final r = await http.get(uri)
+        .timeout(const Duration(seconds: 30));
+    if (r.statusCode != 200) {
+      throw Exception('HTTP ${r.statusCode}');
+    }
+    return jsonDecode(r.body);
   }
+
+  String url(String type, String id, String ext) =>
+      '$host/$type/${Uri.encodeComponent(user)}/${Uri.encodeComponent(pass)}/$id.$ext';
+
+  String get key => '$host/$user';
 }
 
-class LoginPage extends StatefulWidget {
-  const LoginPage({super.key});
-
+class Login extends StatefulWidget {
+  const Login({super.key});
   @override
-  State<LoginPage> createState() => _LoginPageState();
+  State<Login> createState() => _Login();
 }
 
-class _LoginPageState extends State<LoginPage> {
-  final storage = const FlutterSecureStorage();
-  final server = TextEditingController();
-  final username = TextEditingController();
-  final password = TextEditingController();
-  bool loading = true;
+class _Login extends State<Login> {
+  final host = TextEditingController();
+  final user = TextEditingController();
+  final pass = TextEditingController();
+  bool busy = true;
   String error = '';
 
   @override
@@ -48,354 +69,305 @@ class _LoginPageState extends State<LoginPage> {
 
   Future<void> restore() async {
     try {
-      final saved = await storage.read(key: 'account');
-      if (saved != null) {
-        final data = jsonDecode(saved);
-        server.text = data['server'];
-        username.text = data['username'];
-        password.text = data['password'];
+      final s = await storage.read(key: 'account');
+      if (s != null) {
+        final d = jsonDecode(s);
+        host.text = d['server'];
+        user.text = d['username'];
+        pass.text = d['password'];
         await login();
         return;
       }
-    } catch (_) {
-      error = 'לא ניתן לטעון את פרטי ההתחברות';
-    }
-    if (mounted) setState(() => loading = false);
+    } catch (_) {}
+    if (mounted) setState(() => busy = false);
   }
 
   Future<void> login() async {
+    if (!mounted) return;
     setState(() {
-      loading = true;
+      busy = true;
       error = '';
     });
 
     try {
-      var host = server.text.trim();
-      if (!host.startsWith('http://') &&
-          !host.startsWith('https://')) {
-        host = 'http://$host';
+      var h = host.text.trim()
+          .replaceAll(RegExp(r'/+$'), '');
+
+      if (!h.startsWith('http://') &&
+          !h.startsWith('https://')) {
+        h = 'http://$h';
       }
-      host = host.replaceAll(RegExp(r'/+$'), '');
 
-      final api = IPTVApi(
-        host,
-        username.text.trim(),
-        password.text,
-      );
+      final a = Api(h, user.text.trim(), pass.text);
+      final d = await a.get('');
 
-      final result = await api.get('');
-      final auth = result['user_info']['auth'].toString();
-
-      if (auth != '1') {
-        throw Exception('Login failed');
+      if (d['user_info']['auth'].toString() != '1') {
+        throw Exception();
       }
 
       await storage.write(
         key: 'account',
         value: jsonEncode({
-          'server': host,
-          'username': api.user,
-          'password': api.pass,
+          'server': h,
+          'username': a.user,
+          'password': a.pass,
         }),
       );
 
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) => HomePage(api: api),
-        ),
-      );
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        error = 'ההתחברות נכשלה. בדוק פרטים וחיבור לשרת.';
-        loading = false;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: SizedBox(
-          width: 420,
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: loading
-                ? const Center(
-                    child: CircularProgressIndicator(),
-                  )
-                : ListView(
-                    shrinkWrap: true,
-                    children: [
-                      const Icon(Icons.live_tv, size: 72),
-                      const Center(
-                        child: Text(
-                          'IPTV IL',
-                          style: TextStyle(fontSize: 32),
-                        ),
-                      ),
-                      TextField(
-                        controller: server,
-                        decoration: const InputDecoration(
-                          labelText: 'Server URL',
-                        ),
-                      ),
-                      TextField(
-                        controller: username,
-                        decoration: const InputDecoration(
-                          labelText: 'Username',
-                        ),
-                      ),
-                      TextField(
-                        controller: password,
-                        obscureText: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Password',
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      ElevatedButton(
-                        onPressed: login,
-                        child: const Text('התחברות'),
-                      ),
-                      Text(error),
-                    ],
-                  ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class IPTVApi {
-  final String host;
-  final String user;
-  final String pass;
-
-  IPTVApi(this.host, this.user, this.pass);
-
-  Future<dynamic> get(
-    String action, [
-    Map<String, String> extra = const {},
-  ]) async {
-    final uri = Uri.parse('$host/player_api.php').replace(
-      queryParameters: {
-        'username': user,
-        'password': pass,
-        if (action.isNotEmpty) 'action': action,
-        ...extra,
-      },
-    );
-
-    final response = await http
-        .get(uri)
-        .timeout(const Duration(seconds: 25));
-
-    if (response.statusCode != 200) {
-      throw Exception('Server error');
-    }
-
-    return jsonDecode(response.body);
-  }
-
-  String stream(String type, String id, String ext) {
-    return '$host/$type/'
-        '${Uri.encodeComponent(user)}/'
-        '${Uri.encodeComponent(pass)}/$id.$ext';
-  }
-}
-
-class HomePage extends StatelessWidget {
-  final IPTVApi api;
-
-  const HomePage({super.key, required this.api});
-
-  @override
-  Widget build(BuildContext context) {
-    final sections = [
-      ['ערוצים חיים', 'live'],
-      ['סרטים', 'vod'],
-      ['סדרות', 'series'],
-    ];
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('IPTV IL'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.logout),
-            onPressed: () async {
-              await const FlutterSecureStorage()
-                  .delete(key: 'account');
-              if (!context.mounted) return;
-              Navigator.pushReplacement(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => const LoginPage(),
-                ),
-              );
-            },
-          ),
-        ],
-      ),
-      body: Center(
-        child: Wrap(
-          spacing: 20,
-          runSpacing: 20,
-          children: sections.map((section) {
-            return SizedBox(
-              width: 220,
-              height: 140,
-              child: ElevatedButton(
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => LibraryPage(
-                        api: api,
-                        type: section[1],
-                        title: section[0],
-                      ),
-                    ),
-                  );
-                },
-                child: Text(
-                  section[0],
-                  style: const TextStyle(fontSize: 24),
-                ),
-              ),
-            );
-          }).toList(),
-        ),
-      ),
-    );
-  }
-}
-
-class LibraryPage extends StatefulWidget {
-  final IPTVApi api;
-  final String type;
-  final String title;
-
-  const LibraryPage({
-    super.key,
-    required this.api,
-    required this.type,
-    required this.title,
-  });
-
-  @override
-  State<LibraryPage> createState() => _LibraryPageState();
-}
-
-class _LibraryPageState extends State<LibraryPage> {
-  List categories = [];
-  List streams = [];
-  Set<String> hidden = {};
-  bool loading = true;
-  String error = '';
-  String? selected;
-
-  @override
-  void initState() {
-    super.initState();
-    load();
-  }
-
-  String get prefKey =>
-      'hidden_${widget.api.host}_${widget.api.user}_${widget.type}';
-
-  Future<void> load() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      hidden = (prefs.getStringList(prefKey) ?? []).toSet();
-
-      categories = await widget.api.get(
-        'get_${widget.type}_categories',
-      );
-
-      await loadStreams();
+      if (mounted) {
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (_) => Home(a)),
+        );
+      }
     } catch (_) {
       if (mounted) {
         setState(() {
-          error = 'שגיאה בטעינת הספרייה';
-          loading = false;
+          busy = false;
+          error = 'החיבור נכשל. הפרטים השמורים לא נמחקו.';
         });
       }
     }
   }
 
-  Future<void> loadStreams() async {
+  @override
+  void dispose() {
+    host.dispose();
+    user.dispose();
+    pass.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: busy
+            ? const CircularProgressIndicator()
+            : ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.all(24),
+                children: [
+                  const Icon(Icons.live_tv, size: 80),
+                  const Text('IPTV IL',
+                      style: TextStyle(fontSize: 36)),
+                  TextField(
+                    controller: host,
+                    decoration: const InputDecoration(
+                        labelText: 'Server URL'),
+                  ),
+                  TextField(
+                    controller: user,
+                    decoration: const InputDecoration(
+                        labelText: 'Username'),
+                  ),
+                  TextField(
+                    controller: pass,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Password'),
+                  ),
+                  const SizedBox(height: 20),
+                  ElevatedButton(
+                    onPressed: login,
+                    child: const Text('התחברות'),
+                  ),
+                  Text(error),
+                ],
+              ),
+      ),
+    ),
+  );
+}
+
+class Home extends StatelessWidget {
+  final Api api;
+  const Home(this.api, {super.key});
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(
+      title: const Text('IPTV IL'),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.logout),
+          onPressed: () async {
+            await storage.delete(key: 'account');
+            if (c.mounted) {
+              Navigator.pushReplacement(
+                c,
+                MaterialPageRoute(
+                    builder: (_) => const Login()),
+              );
+            }
+          },
+        ),
+      ],
+    ),
+    body: Center(
+      child: Wrap(
+        spacing: 20,
+        runSpacing: 20,
+        children: [
+          for (final e in {
+            'live': 'ערוצים חיים',
+            'vod': 'סרטים',
+            'series': 'סדרות'
+          }.entries)
+            SizedBox(
+              width: 200,
+              height: 120,
+              child: ElevatedButton(
+                onPressed: () => Navigator.push(
+                  c,
+                  MaterialPageRoute(
+                    builder: (_) =>
+                        Library(api, e.key, e.value),
+                  ),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      e.key == 'live'
+                          ? Icons.live_tv
+                          : e.key == 'vod'
+                              ? Icons.movie
+                              : Icons.video_library,
+                      size: 38,
+                    ),
+                    Text(e.value,
+                        style: const TextStyle(fontSize: 24)),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
+class Library extends StatefulWidget {
+  final Api api;
+  final String type, title;
+
+  const Library(this.api, this.type, this.title,
+      {super.key});
+
+  @override
+  State<Library> createState() => _Library();
+}
+
+class _Library extends State<Library> {
+  List cats = [], items = [];
+  Set<String> hidden = {}, fav = {};
+  String? selected;
+  String query = '', error = '';
+  bool busy = true, onlyFav = false;
+  int generation = 0;
+
+  String get key => '${widget.api.key}_${widget.type}';
+
+  String id(dynamic x) =>
+      (x['stream_id'] ?? x['series_id'] ?? x['id'])
+          .toString();
+
+  @override
+  void initState() {
+    super.initState();
+    init();
+  }
+
+  Future<void> init() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      hidden = (p.getStringList('hidden_$key') ?? [])
+          .toSet();
+      fav = (p.getStringList('fav_$key') ?? []).toSet();
+
+      cats = List.from(await widget.api.get(
+          'get_${widget.type}_categories'));
+
+      await load();
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          error = 'טעינת קטגוריות נכשלה';
+        });
+      }
+    }
+  }
+
+  Future<void> load() async {
+    final g = ++generation;
+    if (!mounted) return;
+
     setState(() {
-      loading = true;
+      busy = true;
       error = '';
     });
 
     try {
-      final action = widget.type == 'series'
-          ? 'get_series'
-          : 'get_${widget.type}_streams';
-
-      final result = await widget.api.get(
-        action,
+      final r = await widget.api.get(
+        widget.type == 'series'
+            ? 'get_series'
+            : 'get_${widget.type}_streams',
         selected == null
             ? {}
             : {'category_id': selected!},
       );
 
-      if (!mounted) return;
-
-      setState(() {
-        streams = result;
-        loading = false;
-      });
+      if (mounted && g == generation) {
+        setState(() {
+          items = List.from(r);
+          busy = false;
+        });
+      }
     } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        loading = false;
-        error = 'לא ניתן לטעון תוכן';
-      });
+      if (mounted && g == generation) {
+        setState(() {
+          busy = false;
+          error = 'טעינת תוכן נכשלה';
+        });
+      }
     }
   }
 
-  Future<void> manageCategories() async {
-    await showDialog(
+  Future<void> manage() async {
+    final copy = Set<String>.from(hidden);
+
+    final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, update) => AlertDialog(
+      builder: (c) => StatefulBuilder(
+        builder: (c, update) => AlertDialog(
           title: const Text('בחירת קטגוריות'),
           content: SizedBox(
-            width: 500,
+            width: 450,
             height: 350,
             child: ListView(
-              children: categories.map((c) {
-                final id = c['category_id'].toString();
-
-                return CheckboxListTile(
-                  title: Text(
-                    c['category_name'].toString(),
-                  ),
-                  value: !hidden.contains(id),
-                  onChanged: (value) {
-                    update(() {
-                      if (value == true) {
-                        hidden.remove(id);
+              children: [
+                for (final x in cats)
+                  CheckboxListTile(
+                    title: Text('${x['category_name']}'),
+                    value: !copy.contains(
+                        '${x['category_id']}'),
+                    onChanged: (v) => update(() {
+                      if (v == true) {
+                        copy.remove('${x['category_id']}');
                       } else {
-                        hidden.add(id);
+                        copy.add('${x['category_id']}');
                       }
-                    });
-                  },
-                );
-              }).toList(),
+                    }),
+                  ),
+              ],
             ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: () => Navigator.pop(c, true),
               child: const Text('שמירה'),
             ),
           ],
@@ -403,356 +375,581 @@ class _LibraryPageState extends State<LibraryPage> {
       ),
     );
 
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(prefKey, hidden.toList());
+    if (ok != true || !mounted) return;
 
-    if (!mounted) return;
-    setState(() => selected = null);
-    await loadStreams();
+    setState(() {
+      hidden = copy;
+      selected = null;
+    });
+
+    await (await SharedPreferences.getInstance())
+        .setStringList('hidden_$key', hidden.toList());
+
+    await load();
+  }
+
+  Future<void> toggle(dynamic x) async {
+    setState(() {
+      if (!fav.add(id(x))) fav.remove(id(x));
+    });
+
+    await (await SharedPreferences.getInstance())
+        .setStringList('fav_$key', fav.toList());
   }
 
   @override
-  Widget build(BuildContext context) {
-    final visible = streams.where((s) {
-      return !hidden.contains(s['category_id'].toString());
-    }).toList();
+  Widget build(BuildContext c) {
+    final visible = items.where((x) =>
+        !hidden.contains('${x['category_id']}') &&
+        (!onlyFav || fav.contains(id(x))) &&
+        '${x['name']}'.toLowerCase()
+            .contains(query.toLowerCase())).toList();
 
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.title),
         actions: [
           IconButton(
-            onPressed: manageCategories,
+            onPressed: () =>
+                setState(() => onlyFav = !onlyFav),
+            icon: Icon(onlyFav
+                ? Icons.favorite
+                : Icons.favorite_border),
+          ),
+          IconButton(
+            onPressed: manage,
             icon: const Icon(Icons.settings),
+          ),
+          IconButton(
+            onPressed: load,
+            icon: const Icon(Icons.refresh),
           ),
         ],
       ),
-      body: loading
-          ? const Center(child: CircularProgressIndicator())
-          : Row(
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: TextField(
+              onChanged: (s) => setState(() => query = s),
+              decoration: const InputDecoration(
+                prefixIcon: Icon(Icons.search),
+                hintText: 'חיפוש',
+              ),
+            ),
+          ),
+          Expanded(
+            child: Row(
               children: [
                 SizedBox(
-                  width: 190,
+                  width: 170,
                   child: ListView(
                     children: [
                       ListTile(
                         title: const Text('הכל'),
+                        selected: selected == null,
                         onTap: () {
                           selected = null;
-                          loadStreams();
+                          load();
                         },
                       ),
-                      ...categories
-                          .where((c) => !hidden.contains(
-                              c['category_id'].toString()))
-                          .map((c) => ListTile(
-                                title: Text(
-                                  c['category_name'].toString(),
-                                ),
-                                onTap: () {
-                                  selected =
-                                      c['category_id'].toString();
-                                  loadStreams();
-                                },
-                              )),
+                      for (final x in cats.where((x) =>
+                          !hidden.contains(
+                              '${x['category_id']}')))
+                        ListTile(
+                          title: Text(
+                              '${x['category_name']}'),
+                          selected: selected ==
+                              '${x['category_id']}',
+                          onTap: () {
+                            selected =
+                                '${x['category_id']}';
+                            load();
+                          },
+                        ),
                     ],
                   ),
                 ),
                 Expanded(
-                  child: error.isNotEmpty
-                      ? Center(child: Text(error))
-                      : ListView.builder(
-                          itemCount: visible.length,
-                          itemBuilder: (context, i) {
-                            final item = visible[i];
-                            return ListTile(
-                              title: Text(
-                                item['name'].toString(),
-                              ),
-                              onTap: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        widget.type == 'series'
-                                            ? EpisodesPage(
-                                                api: widget.api,
-                                                series: item,
-                                              )
-                                            : PlayerPage(
-                                                api: widget.api,
-                                                type: widget.type,
-                                                items: visible,
-                                                index: i,
-                                              ),
+                  child: busy
+                      ? const Center(
+                          child: CircularProgressIndicator())
+                      : error.isNotEmpty
+                          ? Center(child: Text(error))
+                          : ListView.builder(
+                              itemCount: visible.length,
+                              itemBuilder: (c, i) {
+                                final x = visible[i];
+                                final image =
+                                    (x['stream_icon'] ??
+                                     x['cover'] ?? '')
+                                        .toString();
+
+                                return ListTile(
+                                  leading: image.startsWith('http')
+                                      ? Image.network(
+                                          image,
+                                          width: 48,
+                                          errorBuilder:
+                                              (_, __, ___) =>
+                                                  const Icon(Icons.tv),
+                                        )
+                                      : const Icon(
+                                          Icons.play_circle),
+                                  title: Text('${x['name']}'),
+                                  trailing: IconButton(
+                                    onPressed: () => toggle(x),
+                                    icon: Icon(
+                                      fav.contains(id(x))
+                                          ? Icons.favorite
+                                          : Icons.favorite_border,
+                                    ),
+                                  ),
+                                  onTap: () => Navigator.push(
+                                    c,
+                                    MaterialPageRoute(
+                                      builder: (_) =>
+                                          widget.type == 'series'
+                                              ? Episodes(widget.api, x)
+                                              : Watch(widget.api,
+                                                  widget.type, visible, i),
+                                    ),
                                   ),
                                 );
                               },
-                            );
-                          },
-                        ),
+                            ),
                 ),
               ],
             ),
+          ),
+        ],
+      ),
     );
   }
 }
 
-class EpisodesPage extends StatelessWidget {
-  final IPTVApi api;
-  final dynamic series;
+class Episodes extends StatelessWidget {
+  final Api api;
+  final dynamic item;
 
-  const EpisodesPage({
-    super.key,
-    required this.api,
-    required this.series,
-  });
+  const Episodes(this.api, this.item, {super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(series['name'].toString()),
-      ),
-      body: FutureBuilder<dynamic>(
-        future: api.get('get_series_info', {
-          'series_id': series['series_id'].toString(),
-        }),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return const Center(
-              child: Text('שגיאה בטעינת פרקים'),
-            );
-          }
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(title: Text('${item['name']}')),
+    body: FutureBuilder<dynamic>(
+      future: api.get('get_series_info', {
+        'series_id': '${item['series_id']}'
+      }),
+      builder: (c, s) {
+        if (s.hasError) {
+          return const Center(
+              child: Text('טעינת פרקים נכשלה'));
+        }
+        if (!s.hasData) {
+          return const Center(
+              child: CircularProgressIndicator());
+        }
 
-          if (!snapshot.hasData) {
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
-          }
+        final e = s.data['episodes'];
 
-          final episodes = snapshot.data['episodes'];
+        if (e is! Map) {
+          return const Center(child: Text('אין פרקים'));
+        }
 
-          if (episodes is! Map) {
-            return const Center(
-              child: Text('אין פרקים זמינים'),
-            );
-          }
-
-          return ListView(
-            children: episodes.entries.map<Widget>((season) {
-              final items = List.from(season.value);
-
-              return ExpansionTile(
+        return ListView(
+          children: [
+            for (final season in e.entries)
+              ExpansionTile(
                 title: Text('עונה ${season.key}'),
-                children: List.generate(items.length, (i) {
-                  return ListTile(
-                    title: Text(
-                      items[i]['title'].toString(),
-                    ),
-                    onTap: () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => PlayerPage(
-                          api: api,
-                          type: 'series',
-                          items: items,
-                          index: i,
+                children: [
+                  for (int i = 0;
+                      i < (season.value as List).length;
+                      i++)
+                    ListTile(
+                      title: Text(
+                          '${season.value[i]['title']}'),
+                      onTap: () => Navigator.push(
+                        c,
+                        MaterialPageRoute(
+                          builder: (_) => Watch(
+                            api,
+                            'series',
+                            List.from(season.value),
+                            i,
+                          ),
                         ),
                       ),
                     ),
-                  );
-                }),
-              );
-            }).toList(),
-          );
-        },
-      ),
-    );
-  }
+                ],
+              ),
+          ],
+        );
+      },
+    ),
+  );
 }
 
-class PlayerPage extends StatefulWidget {
-  final IPTVApi api;
+class Watch extends StatefulWidget {
+  final Api api;
   final String type;
   final List items;
-  final int index;
+  final int start;
 
-  const PlayerPage({
-    super.key,
-    required this.api,
-    required this.type,
-    required this.items,
-    required this.index,
-  });
+  const Watch(this.api, this.type, this.items, this.start,
+      {super.key});
 
   @override
-  State<PlayerPage> createState() => _PlayerPageState();
+  State<Watch> createState() => _Watch();
 }
 
-class _PlayerPageState extends State<PlayerPage> {
-  VideoPlayerController? player;
+class _Watch extends State<Watch> {
+  late final Player player;
+  late final VideoController video;
   late int index;
-  bool loading = true;
-  bool switching = false;
-  String error = '';
+
+  bool busy = true, overlay = true;
+  String error = '', epg = '';
+
+  Timer? timer, saveTimer;
+  int generation = 0;
+  StreamSubscription<String>? errors;
+
+  dynamic get item => widget.items[index];
+
+  String get id =>
+      (item['stream_id'] ?? item['id']).toString();
+
+  String get resumeKey =>
+      'resume_${widget.api.key}_${widget.type}_$id';
 
   @override
   void initState() {
     super.initState();
-    index = widget.index;
-    play();
-  }
+    index = widget.start;
+    player = Player();
+    video = VideoController(player);
 
-  Future<void> play() async {
-    if (switching) return;
-    switching = true;
-
-    setState(() {
-      loading = true;
-      error = '';
+    errors = player.stream.error.listen((e) {
+      if (mounted && !busy) {
+        setState(() => error = 'שגיאת ניגון – נסה שוב');
+      }
     });
 
-    final old = player;
-    player = null;
-    await old?.dispose();
+    open();
 
-    if (!mounted) return;
+    saveTimer = Timer.periodic(
+        const Duration(seconds: 10), (_) => save());
+  }
 
-    try {
-      final item = widget.items[index];
+  Future<void> save() async {
+    if (widget.type != 'live' && !busy) {
+      final k = resumeKey;
+      final pos = player.state.position.inSeconds;
 
-      final type =
-          widget.type == 'vod' ? 'movie' : widget.type;
-
-      final id = (item['stream_id'] ?? item['id']).toString();
-
-      final ext = widget.type == 'live'
-          ? 'm3u8'
-          : (item['container_extension'] ?? 'mp4').toString();
-
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(widget.api.stream(type, id, ext)),
-      );
-
-      player = controller;
-
-      await controller.initialize();
-      if (!mounted) return;
-      await controller.play();
-
-      if (mounted) setState(() => loading = false);
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          error = 'לא ניתן לנגן את השידור';
-          loading = false;
-        });
-      }
-    } finally {
-      switching = false;
+      await (await SharedPreferences.getInstance())
+          .setInt(k, pos);
     }
   }
 
-  void change(int direction) {
-    if (switching || widget.type != 'live') return;
+  void showInfo() {
+    if (!mounted) return;
 
-    index = (index + direction + widget.items.length) %
+    setState(() => overlay = true);
+    timer?.cancel();
+
+    timer = Timer(const Duration(seconds: 8), () {
+      if (mounted) setState(() => overlay = false);
+    });
+  }
+
+  Future<void> open() async {
+    if (!mounted) return;
+    final g = ++generation;
+
+    setState(() {
+      busy = true;
+      error = '';
+      epg = '';
+    });
+
+    showInfo();
+
+    final live = widget.type == 'live';
+    final type =
+        widget.type == 'vod' ? 'movie' : widget.type;
+
+    final urls = <String>[
+      if ((item['direct_source'] ?? '')
+          .toString().startsWith('http'))
+        item['direct_source'].toString(),
+      if (live) ...[
+        widget.api.url(type, id, 'ts'),
+        widget.api.url(type, id, 'm3u8'),
+      ] else
+        widget.api.url(
+          type,
+          id,
+          (item['container_extension'] ?? 'mp4')
+              .toString(),
+        ),
+    ];
+
+    if (live) loadEpg(g);
+
+    for (final url in urls.toSet()) {
+      if (!mounted || g != generation) return;
+
+      try {
+        await player.stop();
+
+        final ready = player.stream.playing
+            .firstWhere((v) => v)
+            .timeout(const Duration(seconds: 18));
+
+        await Future.wait([
+          ready,
+          player.open(Media(url), play: true),
+        ]).timeout(const Duration(seconds: 22));
+
+        if (!mounted || g != generation) return;
+
+        if (!live) {
+          final pos =
+              (await SharedPreferences.getInstance())
+                  .getInt(resumeKey) ?? 0;
+
+          if (pos > 0) {
+            await player.seek(Duration(seconds: pos));
+          }
+        }
+
+        if (mounted && g == generation) {
+          setState(() => busy = false);
+        }
+        return;
+      } catch (_) {}
+    }
+
+    if (mounted && g == generation) {
+      setState(() {
+        busy = false;
+        error =
+            'לא ניתן לנגן. בדוק תאימות שידור או מגבלת חיבורים.';
+      });
+    }
+  }
+
+  String decode(dynamic v) {
+    final s = (v ?? '').toString();
+
+    try {
+      return utf8.decode(base64.decode(s));
+    } catch (_) {
+      return s;
+    }
+  }
+
+  Future<void> loadEpg(int g) async {
+    try {
+      final d = await widget.api.get('get_short_epg', {
+        'stream_id': id,
+        'limit': '4',
+      });
+
+      final list = d['epg_listings'] as List;
+      final now =
+          DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+      final current = list.where((x) =>
+          (int.tryParse('${x['start_timestamp']}') ?? 0)
+              <= now &&
+          (int.tryParse('${x['stop_timestamp']}') ?? 0)
+              > now).toList();
+
+      if (current.isEmpty) return;
+
+      final x = current.first;
+      final end = int.parse('${x['stop_timestamp']}');
+      final next = list.indexOf(x) + 1;
+
+      if (mounted && g == generation) {
+        setState(() {
+          epg = '${decode(x['title'])} | '
+              'נותרו ${(end - now + 59) ~/ 60} דקות'
+              '${next < list.length ? ' | הבא: ${decode(list[next]['title'])}' : ''}';
+        });
+      }
+    } catch (_) {}
+  }
+
+  void zap(int n) {
+    if (busy || widget.type != 'live') return;
+
+    index = (index + n + widget.items.length) %
         widget.items.length;
 
-    play();
+    open();
   }
 
   @override
   void dispose() {
-    player?.dispose();
+    generation++;
+    timer?.cancel();
+    saveTimer?.cancel();
+    errors?.cancel();
+    save();
+    player.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
-    final item = widget.items[index];
+  Widget build(BuildContext c) => Scaffold(
+    backgroundColor: Colors.black,
+    body: Focus(
+      autofocus: true,
+      onKeyEvent: (_, e) {
+        if (e is! KeyDownEvent) {
+          return KeyEventResult.ignored;
+        }
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Focus(
-        autofocus: true,
-        onKeyEvent: (_, event) {
-          if (event is KeyDownEvent) {
-            if (event.logicalKey ==
-                LogicalKeyboardKey.arrowRight) {
-              change(1);
-              return KeyEventResult.handled;
-            }
+        final k = e.logicalKey;
 
-            if (event.logicalKey ==
-                LogicalKeyboardKey.arrowLeft) {
-              change(-1);
-              return KeyEventResult.handled;
-            }
+        if (k == LogicalKeyboardKey.arrowRight ||
+            k == LogicalKeyboardKey.arrowLeft) {
+          final n =
+              k == LogicalKeyboardKey.arrowRight ? 1 : -1;
 
-            if (event.logicalKey ==
-                    LogicalKeyboardKey.select ||
-                event.logicalKey ==
-                    LogicalKeyboardKey.enter) {
-              final p = player;
-              if (p != null && p.value.isInitialized) {
-                p.value.isPlaying ? p.pause() : p.play();
-              }
-              return KeyEventResult.handled;
-            }
+          if (widget.type == 'live') {
+            zap(n);
+          } else {
+            final pos = player.state.position +
+                Duration(seconds: n * 15);
+
+            player.seek(
+                pos.isNegative ? Duration.zero : pos);
           }
 
-          return KeyEventResult.ignored;
-        },
+          showInfo();
+          return KeyEventResult.handled;
+        }
+
+        if (k == LogicalKeyboardKey.enter ||
+            k == LogicalKeyboardKey.select) {
+          if (error.isNotEmpty) {
+            open();
+          } else if (widget.type != 'live') {
+            player.playOrPause();
+          }
+
+          showInfo();
+          return KeyEventResult.handled;
+        }
+
+        if (k == LogicalKeyboardKey.arrowUp ||
+            k == LogicalKeyboardKey.arrowDown) {
+          showInfo();
+          return KeyEventResult.handled;
+        }
+
+        return KeyEventResult.ignored;
+      },
+      child: GestureDetector(
+        onTap: showInfo,
         child: Stack(
           children: [
-            Center(
-              child: loading
-                  ? const CircularProgressIndicator()
-                  : error.isNotEmpty
-                      ? Text(error)
-                      : AspectRatio(
-                          aspectRatio:
-                              player!.value.aspectRatio,
-                          child: VideoPlayer(player!),
-                        ),
+            Positioned.fill(
+              child: Video(
+                controller: video,
+                controls: NoVideoControls,
+              ),
             ),
-            Positioned(
-              left: 20,
-              right: 20,
-              bottom: 20,
-              child: Container(
-                padding: const EdgeInsets.all(12),
-                color: Colors.black54,
-                child: Row(
+            if (busy)
+              const Center(
+                  child: CircularProgressIndicator()),
+            if (error.isNotEmpty)
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (widget.type == 'live')
-                      IconButton(
-                        onPressed: () => change(-1),
-                        icon: const Icon(Icons.chevron_left),
-                      ),
-                    Expanded(
-                      child: Text(
-                        (item['name'] ??
-                                item['title'] ??
-                                '')
-                            .toString(),
-                        style: const TextStyle(fontSize: 22),
-                      ),
+                    Text(error),
+                    ElevatedButton(
+                      onPressed: open,
+                      child: const Text('נסה שוב'),
                     ),
-                    if (widget.type == 'live')
-                      IconButton(
-                        onPressed: () => change(1),
-                        icon: const Icon(Icons.chevron_right),
-                      ),
                   ],
                 ),
               ),
-            ),
+            if (overlay)
+              Positioned(
+                bottom: 16,
+                left: 16,
+                right: 16,
+                child: Container(
+                  color: Colors.black87,
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          if (widget.type == 'live')
+                            IconButton(
+                              onPressed: () => zap(-1),
+                              icon: const Icon(
+                                  Icons.chevron_left),
+                            ),
+                          Expanded(
+                            child: Text(
+                              '${item['name'] ?? item['title'] ?? ''}',
+                              style: const TextStyle(
+                                  fontSize: 22),
+                            ),
+                          ),
+                          if (widget.type == 'live')
+                            IconButton(
+                              onPressed: () => zap(1),
+                              icon: const Icon(
+                                  Icons.chevron_right),
+                            ),
+                          IconButton(
+                            onPressed: () => Navigator.pop(c),
+                            icon: const Icon(Icons.close),
+                          ),
+                        ],
+                      ),
+                      if (epg.isNotEmpty) Text(epg),
+                      if (widget.type != 'live')
+                        StreamBuilder<Duration>(
+                          stream: player.stream.position,
+                          builder: (_, s) {
+                            final pos = s.data ?? Duration.zero;
+                            final duration = player.state.duration;
+                            return Column(
+                              children: [
+                                LinearProgressIndicator(
+                                  value: duration.inSeconds > 0
+                                      ? (pos.inSeconds /
+                                          duration.inSeconds)
+                                          .clamp(0.0, 1.0)
+                                          .toDouble()
+                                      : 0.0,
+                                ),
+                                Text(
+                                  '${pos.toString().split(".").first} / '
+                                  '${duration.toString().split(".").first}',
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),
-    );
-  }
+    ),
+  );
 }
