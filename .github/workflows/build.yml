@@ -1,7 +1,11 @@
 
 name: Build IPTV Premium APK
 
-on: [workflow_dispatch, push]
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - '4.33'
 
 jobs:
   build:
@@ -22,19 +26,29 @@ jobs:
         with:
           channel: stable
 
-      - name: Verify Premium 4.33 source
+      - name: Verify Premium 4.2 source
         run: |
           echo "Branch: $GITHUB_REF_NAME"
           echo "Commit: $GITHUB_SHA"
-          grep -F "IPTV IL PREMIUM 4.33" lib/main.dart
-          grep -F "xmltv.php" lib/main.dart
-          grep -F "class ChannelPicker" lib/main.dart
-          grep -F "onHorizontalDragEnd" lib/main.dart
-          grep -F "catchupUrls" lib/main.dart
-          grep -F "startCatchup" lib/main.dart
-          grep -F "returnLive" lib/main.dart
-          grep -F "tv_archive" lib/main.dart
-          grep -F "timeshift" lib/main.dart
+
+          for marker in \
+            "IPTV IL PREMIUM 4.2" \
+            "xmltv.php" \
+            "class ChannelPicker" \
+            "onHorizontalDragEnd" \
+            "catchupUrls" \
+            "startCatchup" \
+            "returnLive" \
+            "tv_archive" \
+            "timeshift"
+          do
+            if ! grep -qF "$marker" lib/main.dart; then
+              echo "ERROR: Missing source marker: $marker"
+              exit 1
+            fi
+            echo "OK: $marker"
+          done
+
           grep -F "version: 4.2.0+420" pubspec.yaml
           wc -l lib/main.dart
           sha256sum lib/main.dart
@@ -55,10 +69,10 @@ jobs:
       - name: Verify restored source
         run: |
           sha256sum -c /tmp/source.sha256
-          grep -F "IPTV IL PREMIUM 4.33" lib/main.dart
+          grep -F "IPTV IL PREMIUM 4.2" lib/main.dart
           grep -F "catchupUrls" lib/main.dart
           grep -F "startCatchup" lib/main.dart
-          echo "Premium 4.33 Catch-up source verified"
+          echo "Premium 4.2 Catch-up source verified"
 
       - name: Configure Android TV
         run: |
@@ -96,7 +110,7 @@ jobs:
           ensure("uses-feature", "android.hardware.touchscreen", "false")
 
           app = root.find("application")
-          app.set(attr("label"), "IPTV IL Premium 4.33")
+          app.set(attr("label"), "IPTV IL Premium 4.2")
           app.set(attr("usesCleartextTraffic"), "true")
           app.set(attr("allowBackup"), "false")
 
@@ -129,19 +143,19 @@ jobs:
         run: |
           sha256sum -c /tmp/source.sha256
 
-      - name: Build Premium 4.33 APK
+      - name: Build Premium 4.2 APK
         run: |
-          flutter build apk --release --target=lib/main.dart --build-name=4.33 --build-number=420
+          flutter build apk --release --target=lib/main.dart --build-name=4.2.0 --build-number=420
 
       - name: Rename APK
         run: |
           mkdir -p release
-          cp build/app/outputs/flutter-apk/app-release.apk release/IPTV-IL-Premium-v4.33.apk
+          cp build/app/outputs/flutter-apk/app-release.apk release/IPTV-IL-Premium-v4.2.0.apk
           sha256sum release/IPTV-IL-Premium-v4.2.0.apk
 
       - name: Upload Premium APK
         uses: actions/upload-artifact@v4
         with:
-          name: IPTV-IL-Premium-v4.33
-          path: release/IPTV-IL-Premium-v4.33.apk
+          name: IPTV-IL-Premium-v4.2.0
+          path: release/IPTV-IL-Premium-v4.2.0.apk
           if-no-files-found: error
