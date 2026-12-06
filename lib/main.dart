@@ -12,13 +12,15 @@ import 'package:xml/xml.dart';
 
 const storage = FlutterSecureStorage();
 const accent = Color(0xFF00C9A7);
+const appVersion = 'IPTV IL PREMIUM 4.2';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+
   runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
-    title: 'IPTV IL Premium',
+    title: appVersion,
     theme: ThemeData(
       brightness: Brightness.dark,
       useMaterial3: true,
@@ -38,41 +40,47 @@ String itemId(dynamic x) =>
 String itemName(dynamic x) =>
     '${x['name'] ?? x['title'] ?? ''}';
 
-String decodeText(dynamic value) {
-  final s = '${value ?? ''}';
-  if (s.isEmpty) return '';
-  try {
-    final decoded = utf8.decode(
-      base64.decode(base64.normalize(s)),
-    );
-    if (decoded.runes.any((r) => r < 32 && r != 10 && r != 13 && r != 9)) {
-      return s;
-    }
-    return decoded;
-  } catch (_) {
-    return s;
-  }
+String two(int n) => n.toString().padLeft(2, '0');
+
+int nowEpoch() =>
+    DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+String formatTime(Duration d) =>
+    '${d.inHours}:${two(d.inMinutes.remainder(60))}:${two(d.inSeconds.remainder(60))}';
+
+String epgTime(int n) {
+  final d = DateTime.fromMillisecondsSinceEpoch(n * 1000);
+  return '${two(d.hour)}:${two(d.minute)}';
 }
 
-String formatTime(Duration d) {
-  final h = d.inHours;
-  final m = d.inMinutes.remainder(60);
-  final s = d.inSeconds.remainder(60);
-  return '$h:${m.toString().padLeft(2, '0')}:'
-      '${s.toString().padLeft(2, '0')}';
+String epgDate(int n) {
+  final d = DateTime.fromMillisecondsSinceEpoch(n * 1000);
+  return '${two(d.day)}/${two(d.month)}';
 }
 
 String normalizeName(String s) =>
     s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 
+String decodeText(dynamic value) {
+  final s = '${value ?? ''}';
+  try {
+    final d = utf8.decode(base64.decode(base64.normalize(s)));
+    if (d.runes.any((r) =>
+        r < 32 && r != 10 && r != 13 && r != 9)) {
+      return s;
+    }
+    return d;
+  } catch (_) {
+    return s;
+  }
+}
+
 int timestamp(dynamic value) {
   final s = '${value ?? ''}'.trim();
   final n = int.tryParse(s);
-
   if (n != null) {
     return n > 9999999999 ? n ~/ 1000 : n;
   }
-
   return (DateTime.tryParse(s)?.millisecondsSinceEpoch ?? 0) ~/ 1000;
 }
 
@@ -83,24 +91,23 @@ int xmlTimestamp(String s) {
 
   if (m == null) return 0;
 
-  int part(int i) => int.parse(m.group(i)!);
+  int p(int i) => int.parse(m.group(i)!);
 
-  var date = DateTime.utc(
-    part(1), part(2), part(3),
-    part(4), part(5), part(6),
+  var d = DateTime.utc(
+    p(1), p(2), p(3), p(4), p(5), p(6),
   );
 
   if (m.group(7) != null) {
     final offset = Duration(
-      hours: part(8),
-      minutes: part(9),
+      hours: p(8),
+      minutes: p(9),
     );
-    date = m.group(7) == '+'
-        ? date.subtract(offset)
-        : date.add(offset);
+    d = m.group(7) == '+'
+        ? d.subtract(offset)
+        : d.add(offset);
   }
 
-  return date.millisecondsSinceEpoch ~/ 1000;
+  return d.millisecondsSinceEpoch ~/ 1000;
 }
 
 class Program {
@@ -108,22 +115,26 @@ class Program {
   final String description;
   final int start;
   final int end;
+  final bool? hasArchive;
 
   const Program(
     this.title,
     this.description,
     this.start,
-    this.end,
-  );
+    this.end, {
+    this.hasArchive,
+  });
 
   factory Program.fromApi(Map x) {
-    int first(List<dynamic> values) {
-      for (final value in values) {
-        final t = timestamp(value);
+    int first(List values) {
+      for (final v in values) {
+        final t = timestamp(v);
         if (t > 0) return t;
       }
       return 0;
     }
+
+    final flag = x['has_archive'];
 
     return Program(
       decodeText(x['title'] ?? x['name']),
@@ -135,14 +146,23 @@ class Program {
         x['stop'],
         x['end'],
       ]),
+      hasArchive: flag == null
+          ? null
+          : '$flag' == '1' || '$flag' == 'true',
     );
   }
 }
 
 class Api {
-  final String host, user, pass;
+  final String host;
+  final String user;
+  final String pass;
 
   Api(this.host, this.user, this.pass);
+
+  String get key => '$host/$user';
+
+  Duration? serverOffset;
 
   final Map<String, List<Program>> epgCache = {};
   final Map<String, DateTime> epgUpdated = {};
@@ -151,8 +171,6 @@ class Api {
 
   DateTime? xmlUpdated;
   Future<void>? xmlLoading;
-
-  String get key => '$host/$user';
 
   Future<dynamic> get(
     String action, [
@@ -180,29 +198,136 @@ class Api {
     );
   }
 
+  void configureServer(dynamic data) {
+    try {
+      final s = data['server_info'];
+      final epoch = int.tryParse('${s['timestamp_now']}');
+      final local = DateTime.tryParse('${s['time_now']}');
+
+      if (epoch != null && local != null) {
+        final wall = DateTime.utc(
+          local.year,
+          local.month,
+          local.day,
+          local.hour,
+          local.minute,
+          local.second,
+        );
+
+        final delta =
+            wall.millisecondsSinceEpoch ~/ 1000 - epoch;
+
+        final minutes = (delta / 60).round();
+
+        if (minutes.abs() <= 840) {
+          serverOffset = Duration(minutes: minutes);
+        }
+      }
+    } catch (_) {}
+  }
+
   String url(String type, String id, String ext) =>
-      '$host/$type/${Uri.encodeComponent(user)}/'
-      '${Uri.encodeComponent(pass)}/$id.$ext';
+      '$host/$type/${Uri.encodeComponent(user)}/${Uri.encodeComponent(pass)}/$id.$ext';
+
+  int archiveDays(dynamic channel) {
+    final flag =
+        '${channel['tv_archive'] ?? 0}'.toLowerCase();
+
+    if (flag != '1' && flag != 'true') return 0;
+
+    final days = int.tryParse(
+      '${channel['tv_archive_duration'] ?? 0}',
+    ) ?? 0;
+
+    return days > 0 ? days : 1;
+  }
+
+  bool canCatchup(dynamic channel, Program p) {
+    final now = nowEpoch();
+    final days = archiveDays(channel);
+
+    if (p.start >= now) return false;
+
+    if (p.end <= now && p.hasArchive == false) {
+      return false;
+    }
+
+    if (p.hasArchive == true) return true;
+
+    return days > 0 &&
+        p.start >= now - days * 86400;
+  }
+
+  List<String> catchupUrls(dynamic channel, Program p) {
+    final now = nowEpoch();
+
+    final duration = (
+      ((p.end > now ? now : p.end) - p.start + 59) ~/ 60
+    ).clamp(1, 1440);
+
+    final utc = DateTime.fromMillisecondsSinceEpoch(
+      p.start * 1000,
+      isUtc: true,
+    );
+
+    final dates = <DateTime>[
+      if (serverOffset != null) utc.add(serverOffset!),
+      utc.toLocal(),
+      utc,
+    ];
+
+    final u = Uri.encodeComponent(user);
+    final pw = Uri.encodeComponent(pass);
+    final id = itemId(channel);
+
+    final urls = <String>{};
+
+    for (final d in dates) {
+      final start =
+          '${d.year}-${two(d.month)}-${two(d.day)}:${two(d.hour)}-${two(d.minute)}';
+
+      urls.add(
+        '$host/timeshift/$u/$pw/$duration/$start/$id.ts',
+      );
+
+      urls.add(
+        '$host/timeshift/$u/$pw/$duration/$start/$id.m3u8',
+      );
+
+      urls.add(
+        Uri.parse('$host/streaming/timeshift.php').replace(
+          queryParameters: {
+            'username': user,
+            'password': pass,
+            'stream': id,
+            'start': start,
+            'duration': '$duration',
+          },
+        ).toString(),
+      );
+    }
+
+    return urls.toList();
+  }
 
   Future<List<dynamic>> channels() async {
-    final p = await SharedPreferences.getInstance();
+    final prefs = await SharedPreferences.getInstance();
 
-    final hidden = p.getStringList(
-      'hidden_${key}_live',
-    ) ?? [];
+    final hidden =
+        prefs.getStringList('hidden_${key}_live') ?? [];
 
-    final hiddenItems = p.getStringList(
-      'hiddenItems_${key}_live',
-    ) ?? [];
+    final hiddenItems =
+        prefs.getStringList('hiddenItems_${key}_live') ?? [];
 
     final data = await get('get_live_streams');
 
     if (data is! List) return [];
 
     return data.where((x) =>
-        x is Map &&
-        !hidden.contains('${x['category_id']}') &&
-        !hiddenItems.contains(itemId(x))).toList();
+      x is Map &&
+      !hidden.contains('${x['category_id']}') &&
+      !hiddenItems.contains(itemId(x))
+    ).toList();
   }
 
   Future<void> loadXml() async {
@@ -242,16 +367,15 @@ class Api {
       ).timeout(const Duration(seconds: 45));
 
       if (response.statusCode != 200) {
-        throw Exception('XMLTV HTTP ${response.statusCode}');
+        throw Exception('XMLTV unavailable');
       }
 
-      const maxBytes = 50 * 1024 * 1024;
       final bytes = <int>[];
 
       await for (final chunk in response.stream.timeout(
         const Duration(seconds: 45),
       )) {
-        if (bytes.length + chunk.length > maxBytes) {
+        if (bytes.length + chunk.length > 50 * 1024 * 1024) {
           throw Exception('XMLTV too large');
         }
         bytes.addAll(chunk);
@@ -263,12 +387,14 @@ class Api {
 
       final names = <String, String>{};
       final listings = <String, List<Program>>{};
+      final now = nowEpoch();
 
-      for (final channel in doc.findAllElements('channel')) {
-        final id = channel.getAttribute('id') ?? '';
+      for (final c in doc.findAllElements('channel')) {
+        final id = c.getAttribute('id') ?? '';
+
         if (id.isEmpty) continue;
 
-        for (final n in channel.findElements('display-name')) {
+        for (final n in c.findElements('display-name')) {
           names.putIfAbsent(
             normalizeName(n.innerText),
             () => id,
@@ -276,35 +402,28 @@ class Api {
         }
       }
 
-      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-
       for (final x in doc.findAllElements('programme')) {
         final id = x.getAttribute('channel') ?? '';
-
-        final start = xmlTimestamp(
-          x.getAttribute('start') ?? '',
-        );
-
-        final end = xmlTimestamp(
-          x.getAttribute('stop') ?? '',
-        );
+        final start =
+            xmlTimestamp(x.getAttribute('start') ?? '');
+        final end =
+            xmlTimestamp(x.getAttribute('stop') ?? '');
 
         if (id.isEmpty ||
             start <= 0 ||
             end <= start ||
-            end < now - 86400 ||
+            end < now - 30 * 86400 ||
             start > now + 172800) {
           continue;
         }
 
-        final title =
-            x.getElement('title')?.innerText ?? '';
-
-        final desc =
-            x.getElement('desc')?.innerText ?? '';
-
         listings.putIfAbsent(id, () => []).add(
-          Program(title, desc, start, end),
+          Program(
+            x.getElement('title')?.innerText ?? '',
+            x.getElement('desc')?.innerText ?? '',
+            start,
+            end,
+          ),
         );
       }
 
@@ -329,12 +448,14 @@ class Api {
   Future<List<Program>> epg(
     dynamic channel, {
     bool refresh = false,
+    bool history = false,
   }) async {
     final id = itemId(channel);
-    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final cacheKey = '${id}_${history ? 'history' : 'live'}';
+    final now = nowEpoch();
 
-    final cached = epgCache[id];
-    final updated = epgUpdated[id];
+    final cached = epgCache[cacheKey];
+    final updated = epgUpdated[cacheKey];
 
     if (!refresh &&
         cached != null &&
@@ -346,20 +467,23 @@ class Api {
 
     final result = <Program>[];
 
-    bool hasCurrent(List<Program> list) =>
-        list.any((p) => p.start <= now && p.end > now);
+    bool hasCurrent() => result.any(
+      (p) => p.start <= now && p.end > now,
+    );
 
-    bool hasNext(List<Program> list) =>
-        list.any((p) => p.start > now);
+    bool hasNext() => result.any(
+      (p) => p.start > now,
+    );
 
     for (final action in [
-      'get_short_epg',
+      if (!history) 'get_short_epg',
       'get_simple_data_table',
+      if (history) 'get_short_epg',
     ]) {
       try {
         final data = await get(action, {
           'stream_id': id,
-          if (action == 'get_short_epg') 'limit': '30',
+          if (action == 'get_short_epg') 'limit': '50',
         });
 
         final raw = data is Map
@@ -369,32 +493,29 @@ class Api {
         if (raw is List) {
           result.addAll(
             raw.whereType<Map>()
-                .map(Program.fromApi)
-                .where((p) =>
-                    p.start > 0 &&
-                    p.end > p.start &&
-                    p.end > now - 86400),
+              .map(Program.fromApi)
+              .where((p) =>
+                p.start > 0 &&
+                p.end > p.start &&
+                p.end > now - 30 * 86400
+              ),
           );
         }
       } catch (_) {}
 
-      if (hasCurrent(result) && hasNext(result)) {
-        break;
-      }
+      if (!history && hasCurrent() && hasNext()) break;
     }
 
-    if (!hasCurrent(result) || !hasNext(result)) {
+    if (history || !hasCurrent() || !hasNext()) {
       try {
         await loadXml();
 
-        final candidates = <String>[
+        for (final candidate in [
           '${channel['epg_channel_id'] ?? ''}',
           '${channel['tvg_id'] ?? ''}',
           id,
           xmlNames[normalizeName(itemName(channel))] ?? '',
-        ];
-
-        for (final candidate in candidates) {
+        ]) {
           if (candidate.isEmpty) continue;
 
           final list = xmlPrograms[candidate];
@@ -410,18 +531,21 @@ class Api {
     final unique = <String, Program>{};
 
     for (final p in result) {
-      unique.putIfAbsent(
-        '${p.start}_${p.end}',
-        () => p,
-      );
+      final k = '${p.start}_${p.end}';
+
+      if (!unique.containsKey(k) ||
+          (unique[k]!.hasArchive == null &&
+              p.hasArchive != null)) {
+        unique[k] = p;
+      }
     }
 
     final sorted = unique.values.toList()
       ..sort((a, b) => a.start.compareTo(b.start));
 
     if (sorted.isNotEmpty) {
-      epgCache[id] = sorted;
-      epgUpdated[id] = DateTime.now();
+      epgCache[cacheKey] = sorted;
+      epgUpdated[cacheKey] = DateTime.now();
       return sorted;
     }
 
@@ -479,8 +603,10 @@ class _Login extends State<Login> {
     });
 
     try {
-      var h = host.text.trim()
-          .replaceAll(RegExp(r'/+$'), '');
+      var h = host.text.trim().replaceAll(
+        RegExp(r'/+$'),
+        '',
+      );
 
       if (!h.startsWith('http://') &&
           !h.startsWith('https://')) {
@@ -490,9 +616,11 @@ class _Login extends State<Login> {
       final a = Api(h, user.text.trim(), pass.text);
       final d = await a.get('');
 
-      if (d['user_info']['auth'].toString() != '1') {
+      if ('${d['user_info']['auth']}' != '1') {
         throw Exception('Authentication failed');
       }
+
+      a.configureServer(d);
 
       await storage.write(
         key: 'account',
@@ -534,87 +662,88 @@ class _Login extends State<Login> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 480),
           child: busy
-              ? const CircularProgressIndicator()
-              : ListView(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.all(28),
-                  children: [
-                    const Icon(
-                      Icons.live_tv,
-                      size: 90,
+            ? const CircularProgressIndicator()
+            : ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.all(28),
+                children: [
+                  const Icon(
+                    Icons.live_tv,
+                    size: 90,
+                    color: accent,
+                  ),
+                  const Text(
+                    'IPTV IL',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 42,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const Text(
+                    'PREMIUM 4.2',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
                       color: accent,
+                      letterSpacing: 5,
                     ),
-                    const SizedBox(height: 16),
-                    const Text(
-                      'IPTV IL',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 42,
-                        fontWeight: FontWeight.bold,
-                      ),
+                  ),
+                  const SizedBox(height: 32),
+                  TextField(
+                    controller: host,
+                    keyboardType: TextInputType.url,
+                    decoration: const InputDecoration(
+                      labelText: 'Server URL',
+                      prefixIcon: Icon(Icons.dns),
+                      border: OutlineInputBorder(),
                     ),
-                    const Text(
-                      'PREMIUM 4.1',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: accent,
-                        letterSpacing: 5,
-                      ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: user,
+                    decoration: const InputDecoration(
+                      labelText: 'Username',
+                      prefixIcon: Icon(Icons.person),
+                      border: OutlineInputBorder(),
                     ),
-                    const SizedBox(height: 32),
-                    TextField(
-                      controller: host,
-                      keyboardType: TextInputType.url,
-                      decoration: const InputDecoration(
-                        labelText: 'Server URL',
-                        prefixIcon: Icon(Icons.dns),
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: user,
-                      decoration: const InputDecoration(
-                        labelText: 'Username',
-                        prefixIcon: Icon(Icons.person),
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: pass,
-                      obscureText: obscure,
-                      decoration: InputDecoration(
-                        labelText: 'Password',
-                        prefixIcon: const Icon(Icons.lock),
-                        border: const OutlineInputBorder(),
-                        suffixIcon: IconButton(
-                          onPressed: () => setState(
-                            () => obscure = !obscure,
-                          ),
-                          icon: Icon(obscure
-                              ? Icons.visibility
-                              : Icons.visibility_off),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: pass,
+                    obscureText: obscure,
+                    decoration: InputDecoration(
+                      labelText: 'Password',
+                      prefixIcon: const Icon(Icons.lock),
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        onPressed: () => setState(
+                          () => obscure = !obscure,
+                        ),
+                        icon: Icon(
+                          obscure
+                            ? Icons.visibility
+                            : Icons.visibility_off,
                         ),
                       ),
                     ),
-                    const SizedBox(height: 24),
-                    FilledButton(
-                      onPressed: login,
-                      child: const Padding(
-                        padding: EdgeInsets.all(14),
-                        child: Text('התחברות'),
-                      ),
+                  ),
+                  const SizedBox(height: 24),
+                  FilledButton(
+                    onPressed: login,
+                    child: const Padding(
+                      padding: EdgeInsets.all(14),
+                      child: Text('התחברות'),
                     ),
-                    Text(
-                      error,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.redAccent,
-                      ),
+                  ),
+                  Text(
+                    error,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.redAccent,
                     ),
-                  ],
-                ),
+                  ),
+                ],
+              ),
         ),
       ),
     ),
@@ -626,15 +755,15 @@ Widget itemLogo(dynamic item, {double size = 48}) {
       '${item['stream_icon'] ?? item['cover'] ?? ''}';
 
   return image.startsWith('http')
-      ? Image.network(
-          image,
-          width: size,
-          height: size,
-          fit: BoxFit.contain,
-          errorBuilder: (_, __, ___) =>
-              const Icon(Icons.tv, color: accent),
-        )
-      : const Icon(Icons.play_circle, color: accent);
+    ? Image.network(
+        image,
+        width: size,
+        height: size,
+        fit: BoxFit.contain,
+        errorBuilder: (_, __, ___) =>
+            const Icon(Icons.tv, color: accent),
+      )
+    : const Icon(Icons.play_circle, color: accent);
 }
 
 class Home extends StatelessWidget {
@@ -646,37 +775,34 @@ class Home extends StatelessWidget {
     try {
       final p = await SharedPreferences.getInstance();
       final last = p.getString('last_${api.key}_live');
-
-      if (last == null) {
-        if (c.mounted) {
-          ScaffoldMessenger.of(c).showSnackBar(
-            const SnackBar(content: Text('אין ערוץ אחרון')),
-          );
-        }
-        return;
-      }
-
       final items = await api.channels();
-      final index = items.indexWhere((x) => itemId(x) == last);
+
+      final i = items.indexWhere(
+        (x) => itemId(x) == last,
+      );
 
       if (!c.mounted) return;
 
-      if (index >= 0) {
+      if (i >= 0) {
         Navigator.push(
           c,
           MaterialPageRoute(
-            builder: (_) => Watch(api, 'live', items, index),
+            builder: (_) => Watch(api, 'live', items, i),
           ),
         );
       } else {
         ScaffoldMessenger.of(c).showSnackBar(
-          const SnackBar(content: Text('הערוץ אינו זמין')),
+          const SnackBar(
+            content: Text('אין ערוץ אחרון זמין'),
+          ),
         );
       }
     } catch (_) {
       if (c.mounted) {
         ScaffoldMessenger.of(c).showSnackBar(
-          const SnackBar(content: Text('טעינת הערוץ נכשלה')),
+          const SnackBar(
+            content: Text('טעינת הערוץ נכשלה'),
+          ),
         );
       }
     }
@@ -697,7 +823,10 @@ class Home extends StatelessWidget {
           children: [
             Icon(icon, size: 42, color: accent),
             const SizedBox(height: 12),
-            Text(title, style: const TextStyle(fontSize: 20)),
+            Text(
+              title,
+              style: const TextStyle(fontSize: 20),
+            ),
           ],
         ),
       ),
@@ -707,7 +836,7 @@ class Home extends StatelessWidget {
   @override
   Widget build(BuildContext c) => Scaffold(
     appBar: AppBar(
-      title: const Text('IPTV IL PREMIUM 4.1'),
+      title: const Text(appVersion),
       actions: [
         IconButton(
           tooltip: 'התנתקות',
@@ -718,7 +847,9 @@ class Home extends StatelessWidget {
             if (c.mounted) {
               Navigator.pushReplacement(
                 c,
-                MaterialPageRoute(builder: (_) => const Login()),
+                MaterialPageRoute(
+                  builder: (_) => const Login(),
+                ),
               );
             }
           },
@@ -733,19 +864,33 @@ class Home extends StatelessWidget {
           runSpacing: 16,
           alignment: WrapAlignment.center,
           children: [
-            for (final entry in [
-              ('ערוצים חיים', Icons.live_tv, 'live'),
-              ('סרטים', Icons.movie, 'vod'),
-              ('סדרות', Icons.video_library, 'series'),
-            ])
-              tile(entry.$1, entry.$2, () {
-                Navigator.push(
-                  c,
-                  MaterialPageRoute(
-                    builder: (_) => Library(api, entry.$3, entry.$1),
-                  ),
-                );
-              }),
+            tile('ערוצים חיים', Icons.live_tv, () {
+              Navigator.push(
+                c,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      Library(api, 'live', 'ערוצים חיים'),
+                ),
+              );
+            }),
+            tile('סרטים', Icons.movie, () {
+              Navigator.push(
+                c,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      Library(api, 'vod', 'סרטים'),
+                ),
+              );
+            }),
+            tile('סדרות', Icons.video_library, () {
+              Navigator.push(
+                c,
+                MaterialPageRoute(
+                  builder: (_) =>
+                      Library(api, 'series', 'סדרות'),
+                ),
+              );
+            }),
             tile(
               'ערוץ אחרון',
               Icons.history,
@@ -760,7 +905,8 @@ class Home extends StatelessWidget {
 
 class Library extends StatefulWidget {
   final Api api;
-  final String type, title;
+  final String type;
+  final String title;
 
   const Library(
     this.api,
@@ -774,8 +920,8 @@ class Library extends StatefulWidget {
 }
 
 class _Library extends State<Library> {
-  List cats = [];
-  List items = [];
+  List<dynamic> cats = [];
+  List<dynamic> items = [];
 
   Set<String> hidden = {};
   Set<String> fav = {};
@@ -787,6 +933,7 @@ class _Library extends State<Library> {
 
   bool busy = true;
   bool onlyFav = false;
+
   int generation = 0;
 
   String get key => '${widget.api.key}_${widget.type}';
@@ -807,7 +954,9 @@ class _Library extends State<Library> {
           (p.getStringList('hiddenItems_$key') ?? []).toSet();
 
       cats = List.from(
-        await widget.api.get('get_${widget.type}_categories'),
+        await widget.api.get(
+          'get_${widget.type}_categories',
+        ),
       );
 
       final order = p.getStringList('order_$key') ?? [];
@@ -845,9 +994,11 @@ class _Library extends State<Library> {
     try {
       final r = await widget.api.get(
         widget.type == 'series'
-            ? 'get_series'
-            : 'get_${widget.type}_streams',
-        selected == null ? {} : {'category_id': selected!},
+          ? 'get_series'
+          : 'get_${widget.type}_streams',
+        selected == null
+          ? {}
+          : {'category_id': selected!},
       );
 
       if (mounted && g == generation) {
@@ -868,7 +1019,7 @@ class _Library extends State<Library> {
 
   Future<void> manage() async {
     final copy = Set<String>.from(hidden);
-    final ordered = List.from(cats);
+    final ordered = List<dynamic>.from(cats);
 
     final ok = await showDialog<bool>(
       context: context,
@@ -880,13 +1031,10 @@ class _Library extends State<Library> {
             height: 400,
             child: ReorderableListView.builder(
               itemCount: ordered.length,
-              onReorder: (oldIndex, newIndex) {
-                update(() {
-                  if (newIndex > oldIndex) newIndex--;
-                  final x = ordered.removeAt(oldIndex);
-                  ordered.insert(newIndex, x);
-                });
-              },
+              onReorder: (a, b) => update(() {
+                if (b > a) b--;
+                ordered.insert(b, ordered.removeAt(a));
+              }),
               itemBuilder: (c, i) {
                 final x = ordered[i];
                 final id = '${x['category_id']}';
@@ -946,10 +1094,31 @@ class _Library extends State<Library> {
     });
 
     final p = await SharedPreferences.getInstance();
+
     await p.setStringList('fav_$key', fav.toList());
   }
 
   Future<void> hideItem(dynamic x) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(itemName(x)),
+        content: const Text('להסתיר את הפריט?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('ביטול'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('הסתרה'),
+          ),
+        ],
+      ),
+    );
+
+    if (ok != true || !mounted) return;
+
     setState(() => hiddenItems.add(itemId(x)));
 
     final p = await SharedPreferences.getInstance();
@@ -964,30 +1133,30 @@ class _Library extends State<Library> {
     setState(() => hiddenItems.clear());
 
     final p = await SharedPreferences.getInstance();
+
     await p.remove('hiddenItems_$key');
   }
 
-  Widget categoryChip(String name, String? id) =>
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: ChoiceChip(
-          label: Text(name),
-          selected: selected == id,
-          onSelected: (_) {
-            selected = id;
-            load();
-          },
-        ),
-      );
+  Widget categoryChip(String name, String? id) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 4),
+    child: ChoiceChip(
+      label: Text(name),
+      selected: selected == id,
+      onSelected: (_) {
+        selected = id;
+        load();
+      },
+    ),
+  );
 
   @override
   Widget build(BuildContext c) {
     final visible = items.where((x) =>
-        !hidden.contains('${x['category_id']}') &&
-        !hiddenItems.contains(itemId(x)) &&
-        (!onlyFav || fav.contains(itemId(x))) &&
-        itemName(x).toLowerCase()
-            .contains(query.toLowerCase())).toList();
+      !hidden.contains('${x['category_id']}') &&
+      !hiddenItems.contains(itemId(x)) &&
+      (!onlyFav || fav.contains(itemId(x))) &&
+      itemName(x).toLowerCase().contains(query.toLowerCase())
+    ).toList();
 
     final wide = MediaQuery.of(c).size.width > 700;
 
@@ -997,7 +1166,9 @@ class _Library extends State<Library> {
         actions: [
           IconButton(
             tooltip: 'מועדפים',
-            onPressed: () => setState(() => onlyFav = !onlyFav),
+            onPressed: () => setState(
+              () => onlyFav = !onlyFav,
+            ),
             icon: Icon(
               onlyFav ? Icons.favorite : Icons.favorite_border,
             ),
@@ -1043,11 +1214,11 @@ class _Library extends State<Library> {
               height: 55,
               child: ListView(
                 scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.all(6),
                 children: [
                   categoryChip('הכל', null),
-                  for (final x in cats.where((x) =>
-                      !hidden.contains('${x['category_id']}')))
+                  for (final x in cats.where(
+                    (x) => !hidden.contains('${x['category_id']}'),
+                  ))
                     categoryChip(
                       '${x['category_name']}',
                       '${x['category_id']}',
@@ -1071,8 +1242,11 @@ class _Library extends State<Library> {
                             load();
                           },
                         ),
-                        for (final x in cats.where((x) =>
-                            !hidden.contains('${x['category_id']}')))
+                        for (final x in cats.where(
+                          (x) => !hidden.contains(
+                            '${x['category_id']}',
+                          ),
+                        ))
                           ListTile(
                             title: Text('${x['category_name']}'),
                             selected:
@@ -1087,87 +1261,64 @@ class _Library extends State<Library> {
                   ),
                 Expanded(
                   child: busy
-                      ? const Center(
-                          child: CircularProgressIndicator(),
+                    ? const Center(
+                        child: CircularProgressIndicator(),
+                      )
+                    : error.isNotEmpty
+                      ? Center(
+                          child: TextButton(
+                            onPressed: load,
+                            child: Text(error),
+                          ),
                         )
-                      : error.isNotEmpty
-                          ? Center(
-                              child: TextButton(
-                                onPressed: load,
-                                child: Text(error),
-                              ),
-                            )
-                          : visible.isEmpty
-                              ? const Center(child: Text('אין תוכן'))
-                              : ListView.builder(
-                                  itemCount: visible.length,
-                                  itemBuilder: (c, i) {
-                                    final x = visible[i];
+                      : visible.isEmpty
+                        ? const Center(child: Text('אין תוכן'))
+                        : ListView.builder(
+                            itemCount: visible.length,
+                            itemBuilder: (c, i) {
+                              final x = visible[i];
 
-                                    return Card(
-                                      margin: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 3,
-                                      ),
-                                      child: ListTile(
-                                        leading: itemLogo(x),
-                                        title: Text(itemName(x)),
-                                        trailing: IconButton(
-                                          onPressed: () => toggle(x),
-                                          icon: Icon(
-                                            fav.contains(itemId(x))
-                                                ? Icons.favorite
-                                                : Icons.favorite_border,
-                                            color: fav.contains(itemId(x))
-                                                ? accent
-                                                : null,
-                                          ),
-                                        ),
-                                        onLongPress: () async {
-                                          final ok = await showDialog<bool>(
-                                            context: c,
-                                            builder: (d) => AlertDialog(
-                                              title: Text(itemName(x)),
-                                              content: const Text(
-                                                'להסתיר את הפריט?',
-                                              ),
-                                              actions: [
-                                                TextButton(
-                                                  onPressed: () =>
-                                                      Navigator.pop(d),
-                                                  child: const Text('ביטול'),
-                                                ),
-                                                TextButton(
-                                                  onPressed: () =>
-                                                      Navigator.pop(d, true),
-                                                  child: const Text('הסתרה'),
-                                                ),
-                                              ],
+                              final days = widget.type == 'live'
+                                  ? widget.api.archiveDays(x)
+                                  : 0;
+
+                              return Card(
+                                child: ListTile(
+                                  leading: itemLogo(x),
+                                  title: Text(itemName(x)),
+                                  subtitle: days > 0
+                                    ? Text('Catch-up • $days ימים')
+                                    : null,
+                                  trailing: IconButton(
+                                    onPressed: () => toggle(x),
+                                    icon: Icon(
+                                      fav.contains(itemId(x))
+                                        ? Icons.favorite
+                                        : Icons.favorite_border,
+                                      color: fav.contains(itemId(x))
+                                        ? accent
+                                        : null,
+                                    ),
+                                  ),
+                                  onLongPress: () => hideItem(x),
+                                  onTap: () => Navigator.push(
+                                    c,
+                                    MaterialPageRoute(
+                                      builder: (_) =>
+                                        widget.type == 'series'
+                                          ? Episodes(widget.api, x)
+                                          : Watch(
+                                              widget.api,
+                                              widget.type,
+                                              visible,
+                                              i,
                                             ),
-                                          );
-
-                                          if (ok == true && mounted) {
-                                            hideItem(x);
-                                          }
-                                        },
-                                        onTap: () => Navigator.push(
-                                          c,
-                                          MaterialPageRoute(
-                                            builder: (_) =>
-                                                widget.type == 'series'
-                                                    ? Episodes(widget.api, x)
-                                                    : Watch(
-                                                        widget.api,
-                                                        widget.type,
-                                                        visible,
-                                                        i,
-                                                      ),
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  },
+                                    ),
+                                  ),
                                 ),
+                              );
+                            },
+                          ),
                 ),
               ],
             ),
@@ -1195,14 +1346,17 @@ class _Episodes extends State<Episodes> {
   void initState() {
     super.initState();
 
-    data = widget.api.get('get_series_info', {
-      'series_id': '${widget.item['series_id']}',
-    });
+    data = widget.api.get(
+      'get_series_info',
+      {'series_id': '${widget.item['series_id']}'},
+    );
   }
 
   @override
   Widget build(BuildContext c) => Scaffold(
-    appBar: AppBar(title: Text(itemName(widget.item))),
+    appBar: AppBar(
+      title: Text(itemName(widget.item)),
+    ),
     body: FutureBuilder<dynamic>(
       future: data,
       builder: (c, s) {
@@ -1225,18 +1379,18 @@ class _Episodes extends State<Episodes> {
         }
 
         final info = s.data['info'];
-        final seasons = e.keys.toList();
 
-        seasons.sort((a, b) =>
+        final seasons = e.keys.toList()
+          ..sort((a, b) =>
             (int.tryParse('$a') ?? 0)
-                .compareTo(int.tryParse('$b') ?? 0));
+              .compareTo(int.tryParse('$b') ?? 0),
+          );
 
         final all = <dynamic>[];
         final offsets = <dynamic, int>{};
 
         for (final season in seasons) {
           offsets[season] = all.length;
-
           if (e[season] is List) {
             all.addAll(e[season]);
           }
@@ -1304,7 +1458,6 @@ class _ChannelPicker extends State<ChannelPicker> {
   List<dynamic> channels = [];
   String query = '';
   bool loading = true;
-  bool failed = false;
 
   @override
   void initState() {
@@ -1315,38 +1468,32 @@ class _ChannelPicker extends State<ChannelPicker> {
 
   Future<void> load() async {
     try {
-      final result = await widget.api.channels();
+      final r = await widget.api.channels();
 
-      if (!mounted) return;
-
-      setState(() {
-        if (result.isNotEmpty) channels = result;
-        loading = false;
-      });
-    } catch (_) {
       if (mounted) {
         setState(() {
+          if (r.isNotEmpty) channels = r;
           loading = false;
-          failed = true;
         });
       }
+    } catch (_) {
+      if (mounted) setState(() => loading = false);
     }
   }
 
   @override
   Widget build(BuildContext c) {
-    final filtered = channels.where((x) =>
-        itemName(x).toLowerCase()
-            .contains(query.toLowerCase())).toList();
+    final filtered = channels.where(
+      (x) => itemName(x).toLowerCase().contains(
+        query.toLowerCase(),
+      ),
+    ).toList();
 
     return SafeArea(
       child: Column(
         children: [
           ListTile(
-            title: const Text(
-              'רשימת ערוצים',
-              style: TextStyle(fontSize: 22),
-            ),
+            title: const Text('רשימת ערוצים'),
             subtitle: Text('${filtered.length} ערוצים'),
             trailing: IconButton(
               onPressed: () => Navigator.pop(c),
@@ -1365,32 +1512,32 @@ class _ChannelPicker extends State<ChannelPicker> {
             ),
           ),
           if (loading) const LinearProgressIndicator(),
-          if (failed)
-            const Text('מוצגת הרשימה המקומית'),
           Expanded(
             child: filtered.isEmpty
-                ? const Center(child: Text('לא נמצאו ערוצים'))
-                : ListView.builder(
-                    itemCount: filtered.length,
-                    itemBuilder: (c, i) {
-                      final x = filtered[i];
-                      final active = itemId(x) == widget.currentId;
+              ? const Center(child: Text('לא נמצאו ערוצים'))
+              : ListView.builder(
+                  itemCount: filtered.length,
+                  itemBuilder: (c, i) {
+                    final x = filtered[i];
+                    final active = itemId(x) == widget.currentId;
 
-                      return ListTile(
-                        selected: active,
-                        selectedTileColor: accent.withOpacity(0.15),
-                        leading: itemLogo(x),
-                        title: Text(itemName(x)),
-                        trailing: active
-                            ? const Icon(
-                                Icons.play_arrow,
-                                color: accent,
-                              )
-                            : null,
-                        onTap: () => Navigator.pop(c, x),
-                      );
-                    },
-                  ),
+                    return ListTile(
+                      selected: active,
+                      selectedTileColor: accent.withOpacity(0.15),
+                      leading: itemLogo(x),
+                      title: Text(itemName(x)),
+                      trailing: Icon(
+                        active
+                          ? Icons.play_arrow
+                          : widget.api.archiveDays(x) > 0
+                            ? Icons.history
+                            : Icons.tv,
+                        color: active ? accent : null,
+                      ),
+                      onTap: () => Navigator.pop(c, x),
+                    );
+                  },
+                ),
           ),
         ],
       ),
@@ -1420,6 +1567,7 @@ class _Watch extends State<Watch> {
   late final Player player;
   late final VideoController video;
   late final List<dynamic> playlist;
+
   late int index;
 
   bool busy = true;
@@ -1431,11 +1579,16 @@ class _Watch extends State<Watch> {
   bool epgBusy = false;
 
   String error = '';
+
   List<Program> programs = [];
+  Program? archiveProgram;
 
   BoxFit fit = BoxFit.contain;
 
-  Timer? timer, saveTimer, clock, epgTimer;
+  Timer? timer;
+  Timer? saveTimer;
+  Timer? clock;
+  Timer? epgTimer;
 
   StreamSubscription<String>? errors;
   StreamSubscription<bool>? completed;
@@ -1444,6 +1597,9 @@ class _Watch extends State<Watch> {
   double swipe = 0;
 
   bool get live => widget.type == 'live';
+  bool get archive => archiveProgram != null;
+  bool get realtime => live && !archive;
+
   dynamic get item => playlist[index];
 
   String get id => itemId(item);
@@ -1452,8 +1608,7 @@ class _Watch extends State<Watch> {
   String get resumeKey =>
       'resume_${widget.api.key}_${widget.type}_$id';
 
-  int get now =>
-      DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  int get now => nowEpoch();
 
   Program? get currentProgram {
     for (final p in programs) {
@@ -1490,14 +1645,16 @@ class _Watch extends State<Watch> {
     });
 
     completed = player.stream.completed.listen((v) {
-      if (v &&
-          mounted &&
-          !busy &&
-          !switching &&
+      if (v && mounted && !busy && !switching) {
+        if (archive) {
+          showInfo();
+        } else if (
           widget.type == 'series' &&
           autoNext &&
-          index < playlist.length - 1) {
-        change(index + 1);
+          index < playlist.length - 1
+        ) {
+          change(index + 1);
+        }
       }
     });
 
@@ -1542,16 +1699,14 @@ class _Watch extends State<Watch> {
     if (!mounted) return;
 
     setState(() => overlay = true);
+
     timer?.cancel();
 
-    timer = Timer(
-      const Duration(seconds: 12),
-      () {
-        if (mounted && !busy && error.isEmpty) {
-          setState(() => overlay = false);
-        }
-      },
-    );
+    timer = Timer(const Duration(seconds: 12), () {
+      if (mounted && !busy && error.isEmpty) {
+        setState(() => overlay = false);
+      }
+    });
   }
 
   Future<void> loadEpg(
@@ -1565,14 +1720,14 @@ class _Watch extends State<Watch> {
     setState(() => epgBusy = true);
 
     try {
-      final result = await widget.api.epg(
+      final r = await widget.api.epg(
         channel,
         refresh: refresh,
       );
 
       if (mounted && g == generation) {
         setState(() {
-          programs = result;
+          programs = r;
           epgBusy = false;
         });
       }
@@ -1587,12 +1742,13 @@ class _Watch extends State<Watch> {
     if (!mounted || switching) return;
 
     switching = true;
+
     final g = ++generation;
 
     setState(() {
       busy = true;
       error = '';
-      programs = [];
+      if (!archive) programs = [];
     });
 
     showInfo();
@@ -1601,21 +1757,23 @@ class _Watch extends State<Watch> {
         ? 'movie'
         : widget.type;
 
-    final urls = <String>[
-      if ('${item['direct_source'] ?? ''}'.startsWith('http'))
-        '${item['direct_source']}',
-      if (live) ...[
-        widget.api.url(type, id, 'ts'),
-        widget.api.url(type, id, 'm3u8'),
-      ] else
-        widget.api.url(
-          type,
-          id,
-          '${item['container_extension'] ?? 'mp4'}',
-        ),
-    ];
+    final urls = archive
+      ? widget.api.catchupUrls(item, archiveProgram!)
+      : <String>[
+          if ('${item['direct_source'] ?? ''}'.startsWith('http'))
+            '${item['direct_source']}',
+          if (live) ...[
+            widget.api.url(type, id, 'ts'),
+            widget.api.url(type, id, 'm3u8'),
+          ] else
+            widget.api.url(
+              type,
+              id,
+              '${item['container_extension'] ?? 'mp4'}',
+            ),
+        ];
 
-    if (live) loadEpg(g);
+    if (live && !archive) loadEpg(g);
 
     try {
       for (final url in urls.toSet()) {
@@ -1626,12 +1784,12 @@ class _Watch extends State<Watch> {
 
           final ready = player.stream.playing
               .firstWhere((v) => v)
-              .timeout(const Duration(seconds: 18));
+              .timeout(const Duration(seconds: 15));
 
           await Future.wait([
             ready,
             player.open(Media(url), play: true),
-          ]).timeout(const Duration(seconds: 22));
+          ]).timeout(const Duration(seconds: 20));
 
           if (!mounted || g != generation) return;
 
@@ -1664,12 +1822,40 @@ class _Watch extends State<Watch> {
       if (mounted && g == generation) {
         setState(() {
           busy = false;
-          error = 'לא ניתן לנגן. נסה שוב.';
+
+          error = archive
+            ? 'ההקלטה אינה זמינה או שהשרת אינו תומך בפורמט'
+            : 'לא ניתן לנגן. נסה שוב.';
         });
       }
     } finally {
       switching = false;
     }
+  }
+
+  Future<void> startCatchup(Program p) async {
+    if (!live || switching || busy) return;
+
+    if (!widget.api.canCatchup(item, p)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('ההקלטה אינה זמינה בערוץ זה'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => archiveProgram = p);
+
+    await open();
+  }
+
+  Future<void> returnLive() async {
+    if (!mounted || switching || !archive) return;
+
+    setState(() => archiveProgram = null);
+
+    await open();
   }
 
   Future<void> change(int next) async {
@@ -1689,7 +1875,11 @@ class _Watch extends State<Watch> {
 
       if (!mounted) return;
 
-      setState(() => index = next);
+      setState(() {
+        index = next;
+        archiveProgram = null;
+      });
+
       await open();
     } finally {
       changing = false;
@@ -1697,7 +1887,7 @@ class _Watch extends State<Watch> {
   }
 
   void zap(int n) {
-    if (!live || busy || switching) return;
+    if (!realtime || busy || switching) return;
 
     change(
       (index + n + playlist.length) % playlist.length,
@@ -1705,7 +1895,7 @@ class _Watch extends State<Watch> {
   }
 
   void seek(int seconds) {
-    if (live || busy) return;
+    if (realtime || busy) return;
 
     final max = player.state.duration.inSeconds;
 
@@ -1716,16 +1906,17 @@ class _Watch extends State<Watch> {
     ).clamp(0, max).toInt();
 
     player.seek(Duration(seconds: pos));
+
     showInfo();
   }
 
   void resize() {
     setState(() {
       fit = fit == BoxFit.contain
-          ? BoxFit.cover
-          : fit == BoxFit.cover
-              ? BoxFit.fill
-              : BoxFit.contain;
+        ? BoxFit.cover
+        : fit == BoxFit.cover
+          ? BoxFit.fill
+          : BoxFit.contain;
     });
 
     showInfo();
@@ -1734,22 +1925,20 @@ class _Watch extends State<Watch> {
   Future<void> toggleFullscreen() async {
     fullscreen = !fullscreen;
 
-    if (fullscreen) {
-      await SystemChrome.setEnabledSystemUIMode(
-        SystemUiMode.immersiveSticky,
-      );
+    await SystemChrome.setEnabledSystemUIMode(
+      fullscreen
+        ? SystemUiMode.immersiveSticky
+        : SystemUiMode.edgeToEdge,
+    );
 
-      await SystemChrome.setPreferredOrientations([
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
-    } else {
-      await SystemChrome.setEnabledSystemUIMode(
-        SystemUiMode.edgeToEdge,
-      );
-
-      await SystemChrome.setPreferredOrientations([]);
-    }
+    await SystemChrome.setPreferredOrientations(
+      fullscreen
+        ? [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]
+        : [],
+    );
 
     if (mounted) {
       setState(() {});
@@ -1788,7 +1977,11 @@ class _Watch extends State<Watch> {
         target = playlist.length - 1;
       }
 
-      await change(target);
+      if (target == index && archive) {
+        await returnLive();
+      } else {
+        await change(target);
+      }
     }
 
     showInfo();
@@ -1811,13 +2004,11 @@ class _Watch extends State<Watch> {
                 Navigator.pop(c);
               },
             ),
-            for (final track in player.state.tracks.audio)
+            for (final t in player.state.tracks.audio)
               ListTile(
-                title: Text(
-                  track.title ?? track.language ?? track.id,
-                ),
+                title: Text(t.title ?? t.language ?? t.id),
                 onTap: () {
-                  player.setAudioTrack(track);
+                  player.setAudioTrack(t);
                   Navigator.pop(c);
                 },
               ),
@@ -1846,13 +2037,11 @@ class _Watch extends State<Watch> {
                 Navigator.pop(c);
               },
             ),
-            for (final track in player.state.tracks.subtitle)
+            for (final t in player.state.tracks.subtitle)
               ListTile(
-                title: Text(
-                  track.title ?? track.language ?? track.id,
-                ),
+                title: Text(t.title ?? t.language ?? t.id),
                 onTap: () {
-                  player.setSubtitleTrack(track);
+                  player.setSubtitleTrack(t);
                   Navigator.pop(c);
                 },
               ),
@@ -1864,24 +2053,18 @@ class _Watch extends State<Watch> {
     showInfo();
   }
 
-  String epgTime(int value) {
-    final d = DateTime.fromMillisecondsSinceEpoch(
-      value * 1000,
-    );
-
-    return '${d.hour.toString().padLeft(2, '0')}:'
-        '${d.minute.toString().padLeft(2, '0')}';
-  }
-
   Future<void> epgMenu() async {
     timer?.cancel();
 
     final channel = item;
-    final g = generation;
+    final days = widget.api.archiveDays(channel);
 
-    Future<List<Program>> future = widget.api.epg(channel);
+    Future<List<Program>> future =
+        widget.api.epg(channel, history: true);
 
-    await showDialog<void>(
+    String filter = 'all';
+
+    final selected = await showDialog<Program>(
       context: context,
       builder: (c) => StatefulBuilder(
         builder: (c, update) => Dialog(
@@ -1892,22 +2075,43 @@ class _Watch extends State<Watch> {
             child: Column(
               children: [
                 ListTile(
-                  title: const Text(
-                    'לוח שידורים',
-                    style: TextStyle(fontSize: 22),
+                  title: const Text('לוח שידורים ו-Catch-up'),
+                  subtitle: Text(
+                    '${itemName(channel)}\n'
+                    '${days > 0 ? "ארכיון עד $days ימים" : "ללא ארכיון מדווח"}',
                   ),
-                  subtitle: Text(itemName(channel)),
                   trailing: IconButton(
-                    tooltip: 'רענון EPG',
                     icon: const Icon(Icons.refresh),
-                    onPressed: () {
-                      update(() {
-                        future = widget.api.epg(
-                          channel,
-                          refresh: true,
-                        );
-                      });
-                    },
+                    onPressed: () => update(() {
+                      future = widget.api.epg(
+                        channel,
+                        history: true,
+                        refresh: true,
+                      );
+                    }),
+                  ),
+                ),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final e in [
+                        ('all', 'הכל'),
+                        ('today', 'היום'),
+                        ('archive', 'הקלטות'),
+                        ('future', 'בהמשך'),
+                      ])
+                        Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: ChoiceChip(
+                            label: Text(e.$2),
+                            selected: filter == e.$1,
+                            onSelected: (_) => update(
+                              () => filter = e.$1,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
                 Expanded(
@@ -1917,29 +2121,39 @@ class _Watch extends State<Watch> {
                       if (s.connectionState ==
                           ConnectionState.waiting) {
                         return const Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              CircularProgressIndicator(),
-                              SizedBox(height: 12),
-                              Text('טוען לוח שידורים...'),
-                            ],
-                          ),
+                          child: CircularProgressIndicator(),
                         );
                       }
 
-                      final list = s.data ?? [];
+                      final list = (s.data ?? []).where((p) {
+                        final d =
+                            DateTime.fromMillisecondsSinceEpoch(
+                              p.start * 1000,
+                            );
+
+                        final today = DateTime.now();
+
+                        if (filter == 'archive') {
+                          return widget.api.canCatchup(channel, p);
+                        }
+
+                        if (filter == 'future') {
+                          return p.start > now;
+                        }
+
+                        if (filter == 'today') {
+                          return d.year == today.year &&
+                              d.month == today.month &&
+                              d.day == today.day;
+                        }
+
+                        return p.end >= now ||
+                            widget.api.canCatchup(channel, p);
+                      }).toList();
 
                       if (list.isEmpty) {
                         return const Center(
-                          child: Padding(
-                            padding: EdgeInsets.all(20),
-                            child: Text(
-                              'לא נמצאו נתוני EPG לערוץ זה.\n'
-                              'נבדקו מקורות Xtream ו-XMLTV.',
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
+                          child: Text('לא נמצאו תוכניות זמינות'),
                         );
                       }
 
@@ -1947,32 +2161,41 @@ class _Watch extends State<Watch> {
                         itemCount: list.length,
                         itemBuilder: (c, i) {
                           final p = list[i];
+
                           final active =
                               p.start <= now && p.end > now;
 
-                          final day =
-                              DateTime.fromMillisecondsSinceEpoch(
-                                p.start * 1000,
-                              );
+                          final available =
+                              widget.api.canCatchup(channel, p);
 
                           return ListTile(
                             selected: active,
                             selectedTileColor:
                                 accent.withOpacity(0.15),
                             leading: Icon(
-                              active
-                                  ? Icons.play_circle
-                                  : Icons.schedule,
-                              color: active ? accent : null,
+                              available
+                                ? Icons.replay_circle_filled
+                                : Icons.schedule,
+                              color: available ? accent : null,
                             ),
                             title: Text(p.title),
                             subtitle: Text(
-                              '${day.day}/${day.month} | '
-                              '${epgTime(p.start)} - '
-                              '${epgTime(p.end)}\n'
-                              '${p.description}',
+                              '${epgDate(p.start)} | '
+                              '${epgTime(p.start)} - ${epgTime(p.end)}'
+                              '${active ? " • משודר עכשיו" : ""}'
+                              '\n${p.description}',
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            isThreeLine: p.description.isNotEmpty,
+                            trailing: available
+                              ? const Icon(
+                                  Icons.play_arrow,
+                                  color: accent,
+                                )
+                              : null,
+                            onTap: available
+                              ? () => Navigator.pop(c, p)
+                              : null,
                           );
                         },
                       );
@@ -1990,86 +2213,21 @@ class _Watch extends State<Watch> {
       ),
     );
 
-    if (mounted && g == generation) {
-      loadEpg(g);
-      showInfo();
-    }
-  }
+    if (!mounted) return;
 
-  Widget epgInfo() {
-    final current = currentProgram;
-    final next = nextProgram;
-
-    if (current == null) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (epgBusy)
-            const LinearProgressIndicator(),
-          Text(
-            epgBusy
-                ? 'טוען נתוני EPG...'
-                : 'אין מידע על התוכנית הנוכחית',
-            style: const TextStyle(color: Colors.white54),
-          ),
-          if (next != null)
-            Text(
-              'הבא: ${next.title} | ${epgTime(next.start)}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-        ],
-      );
+    if (selected != null) {
+      await startCatchup(selected);
+    } else {
+      loadEpg(generation);
     }
 
-    final total = current.end - current.start;
-
-    final progress = total > 0
-        ? ((now - current.start) / total)
-            .clamp(0.0, 1.0).toDouble()
-        : 0.0;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'משודר עכשיו',
-          style: TextStyle(color: accent, fontSize: 12),
-        ),
-        Text(
-          current.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 16,
-          ),
-        ),
-        const SizedBox(height: 6),
-        LinearProgressIndicator(
-          value: progress,
-          color: accent,
-        ),
-        const SizedBox(height: 4),
-        Text(
-          '${epgTime(current.start)} - ${epgTime(current.end)}'
-          ' | נותרו ${(current.end - now + 59) ~/ 60} דקות',
-        ),
-        if (next != null)
-          Text(
-            'הבא: ${next.title} | '
-            '${epgTime(next.start)} - ${epgTime(next.end)}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-      ],
-    );
+    showInfo();
   }
 
   Future<void> programDetails() async {
     timer?.cancel();
 
-    final p = currentProgram;
+    final p = archiveProgram ?? currentProgram;
 
     await showDialog<void>(
       context: context,
@@ -2077,8 +2235,8 @@ class _Watch extends State<Watch> {
         title: Text(name),
         content: SingleChildScrollView(
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Center(child: itemLogo(item, size: 80)),
               const SizedBox(height: 16),
@@ -2096,8 +2254,8 @@ class _Watch extends State<Watch> {
                 const SizedBox(height: 12),
                 Text(
                   p.description.isEmpty
-                      ? 'אין תיאור זמין'
-                      : p.description,
+                    ? 'אין תיאור זמין'
+                    : p.description,
                 ),
               ] else
                 const Text('אין נתוני תוכנית זמינים'),
@@ -2116,6 +2274,82 @@ class _Watch extends State<Watch> {
     showInfo();
   }
 
+  Widget epgInfo() {
+    final current = currentProgram;
+    final next = nextProgram;
+
+    if (current == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (epgBusy) const LinearProgressIndicator(),
+          Text(
+            epgBusy
+              ? 'טוען נתוני EPG...'
+              : 'אין מידע על התוכנית הנוכחית',
+          ),
+          if (next != null)
+            Text(
+              'הבא: ${next.title} | ${epgTime(next.start)}',
+            ),
+        ],
+      );
+    }
+
+    final total = current.end - current.start;
+
+    final progress = total > 0
+      ? ((now - current.start) / total)
+          .clamp(0.0, 1.0).toDouble()
+      : 0.0;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'משודר עכשיו',
+          style: TextStyle(color: accent, fontSize: 12),
+        ),
+        Text(
+          current.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 6),
+        LinearProgressIndicator(
+          value: progress,
+          color: accent,
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '${epgTime(current.start)} - ${epgTime(current.end)}'
+          ' | נותרו ${(current.end - now + 59) ~/ 60} דקות',
+        ),
+        if (next != null)
+          Text(
+            'הבא: ${next.title} | ${epgTime(next.start)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        if (widget.api.canCatchup(item, current))
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: FilledButton.icon(
+              onPressed: busy
+                ? null
+                : () => startCatchup(current),
+              icon: const Icon(Icons.restart_alt),
+              label: const Text('צפייה מההתחלה'),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget vodControls() => StreamBuilder<Duration>(
     stream: player.stream.position,
     builder: (c, s) {
@@ -2124,55 +2358,58 @@ class _Watch extends State<Watch> {
       final max = total.inSeconds.toDouble();
 
       return Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           Slider(
             value: max > 0
-                ? pos.inSeconds.toDouble()
-                    .clamp(0.0, max).toDouble()
-                : 0,
-            max: max > 0 ? max : 1,
+              ? pos.inSeconds.toDouble()
+                  .clamp(0.0, max).toDouble()
+              : 0.0,
+            max: max > 0 ? max : 1.0,
             onChanged: max > 0 && !busy
-                ? (v) {
-                    player.seek(Duration(seconds: v.toInt()));
-                    showInfo();
-                  }
-                : null,
+              ? (v) {
+                  player.seek(Duration(seconds: v.toInt()));
+                  showInfo();
+                }
+              : null,
           ),
-          Text('${formatTime(pos)} / ${formatTime(total)}'),
+          Text(
+            '${formatTime(pos)} / ${formatTime(total)}',
+          ),
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               IconButton(
-                onPressed: () => seek(-15),
+                onPressed: () => seek(-10),
                 icon: const Icon(Icons.replay_10),
               ),
               StreamBuilder<bool>(
                 stream: player.stream.playing,
                 builder: (_, s) => IconButton(
                   onPressed: busy
-                      ? null
-                      : () {
-                          player.playOrPause();
-                          showInfo();
-                        },
+                    ? null
+                    : () {
+                        player.playOrPause();
+                        showInfo();
+                      },
                   iconSize: 36,
                   icon: Icon(
                     (s.data ?? player.state.playing)
-                        ? Icons.pause_circle
-                        : Icons.play_circle,
+                      ? Icons.pause_circle
+                      : Icons.play_circle,
                   ),
                 ),
               ),
               IconButton(
-                onPressed: () => seek(15),
+                onPressed: () => seek(10),
                 icon: const Icon(Icons.forward_10),
               ),
               if (widget.type == 'series' &&
                   index < playlist.length - 1)
                 IconButton(
-                  tooltip: 'הפרק הבא',
                   onPressed: () => change(index + 1),
                   icon: const Icon(Icons.skip_next),
+                  tooltip: 'הפרק הבא',
                 ),
             ],
           ),
@@ -2210,8 +2447,12 @@ class _Watch extends State<Watch> {
     backgroundColor: Colors.black,
     body: Focus(
       autofocus: true,
-      onKeyEvent: (_, e) {
+      onKeyEvent: (node, e) {
         if (e is! KeyDownEvent) {
+          return KeyEventResult.ignored;
+        }
+
+        if (!node.hasPrimaryFocus && overlay) {
           return KeyEventResult.ignored;
         }
 
@@ -2219,17 +2460,17 @@ class _Watch extends State<Watch> {
 
         if (k == LogicalKeyboardKey.arrowRight ||
             k == LogicalKeyboardKey.arrowLeft) {
-          final n = k == LogicalKeyboardKey.arrowRight
-              ? 1
-              : -1;
+          final n =
+              k == LogicalKeyboardKey.arrowRight ? 1 : -1;
 
-          if (live) {
+          if (realtime) {
             zap(n);
           } else {
             seek(n * 15);
           }
 
           showInfo();
+
           return KeyEventResult.handled;
         }
 
@@ -2237,11 +2478,12 @@ class _Watch extends State<Watch> {
             k == LogicalKeyboardKey.select) {
           if (error.isNotEmpty) {
             open();
-          } else if (!live && !busy) {
+          } else if (!realtime && !busy) {
             player.playOrPause();
           }
 
           showInfo();
+
           return KeyEventResult.handled;
         }
 
@@ -2251,11 +2493,17 @@ class _Watch extends State<Watch> {
           } else {
             showInfo();
           }
+
           return KeyEventResult.handled;
         }
 
         if (k == LogicalKeyboardKey.arrowDown) {
-          showInfo();
+          if (live && !busy) {
+            epgMenu();
+          } else {
+            showInfo();
+          }
+
           return KeyEventResult.handled;
         }
 
@@ -2275,15 +2523,14 @@ class _Watch extends State<Watch> {
               },
               onDoubleTap: resize,
               onHorizontalDragStart: (_) => swipe = 0,
-              onHorizontalDragUpdate: (d) {
-                swipe += d.delta.dx;
-              },
+              onHorizontalDragUpdate: (d) =>
+                  swipe += d.delta.dx,
               onHorizontalDragEnd: (_) {
                 if (swipe.abs() < 50) return;
 
                 final n = swipe > 0 ? 1 : -1;
 
-                if (live) {
+                if (realtime) {
                   zap(n);
                 } else {
                   seek(n * 15);
@@ -2300,7 +2547,9 @@ class _Watch extends State<Watch> {
           ),
           if (busy)
             const Center(
-              child: CircularProgressIndicator(color: accent),
+              child: CircularProgressIndicator(
+                color: accent,
+              ),
             ),
           if (error.isNotEmpty)
             Center(
@@ -2310,11 +2559,19 @@ class _Watch extends State<Watch> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(error),
+                      Text(
+                        error,
+                        textAlign: TextAlign.center,
+                      ),
                       FilledButton(
                         onPressed: open,
                         child: const Text('נסה שוב'),
                       ),
+                      if (archive)
+                        TextButton(
+                          onPressed: returnLive,
+                          child: const Text('חזרה לשידור חי'),
+                        ),
                     ],
                   ),
                 ),
@@ -2336,18 +2593,22 @@ class _Watch extends State<Watch> {
                       ),
                       Expanded(
                         child: Text(
-                          name,
+                          archive ? '$name • Catch-up' : name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      if (archive)
+                        const Icon(
+                          Icons.history,
+                          color: accent,
+                        ),
                       IconButton(
-                        tooltip: 'מסך מלא',
                         onPressed: toggleFullscreen,
                         icon: Icon(
                           fullscreen
-                              ? Icons.fullscreen_exit
-                              : Icons.fullscreen,
+                            ? Icons.fullscreen_exit
+                            : Icons.fullscreen,
                         ),
                       ),
                     ],
@@ -2364,98 +2625,164 @@ class _Watch extends State<Watch> {
                 top: false,
                 child: Container(
                   color: Colors.black87,
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (live) ...[
-                        Row(
-                          children: [
-                            IconButton(
-                              onPressed: () => zap(-1),
-                              icon: const Icon(Icons.chevron_left),
+                  padding: const EdgeInsets.all(10),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight:
+                          MediaQuery.of(c).size.height * 0.78,
+                    ),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (realtime) ...[
+                            Row(
+                              children: [
+                                IconButton(
+                                  onPressed: () => zap(-1),
+                                  icon: const Icon(
+                                    Icons.chevron_left,
+                                  ),
+                                ),
+                                itemLogo(item, size: 36),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    name,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 18,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  onPressed: () => zap(1),
+                                  icon: const Icon(
+                                    Icons.chevron_right,
+                                  ),
+                                ),
+                              ],
                             ),
-                            itemLogo(item, size: 36),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                name,
-                                textAlign: TextAlign.center,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 18),
-                              ),
-                            ),
-                            IconButton(
-                              onPressed: () => zap(1),
-                              icon: const Icon(Icons.chevron_right),
-                            ),
-                          ],
-                        ),
-                        epgInfo(),
-                      ] else
-                        vodControls(),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            if (live)
-                              IconButton(
-                                tooltip: 'ערוצים',
-                                onPressed: channelList,
-                                icon: const Icon(Icons.list),
-                              ),
-                            if (live)
-                              IconButton(
-                                tooltip: 'לוח שידורים',
-                                onPressed: epgMenu,
-                                icon: const Icon(Icons.calendar_month),
-                              ),
-                            if (live)
-                              IconButton(
-                                tooltip: 'פרטי תוכנית',
-                                onPressed: programDetails,
-                                icon: const Icon(Icons.info_outline),
-                              ),
-                            IconButton(
-                              tooltip: 'שמע',
-                              onPressed: audioMenu,
-                              icon: const Icon(Icons.audiotrack),
-                            ),
-                            IconButton(
-                              tooltip: 'כתוביות',
-                              onPressed: subtitleMenu,
-                              icon: const Icon(Icons.subtitles),
-                            ),
-                            IconButton(
-                              tooltip: 'גודל תמונה',
-                              onPressed: resize,
-                              icon: const Icon(Icons.aspect_ratio),
-                            ),
-                            IconButton(
-                              tooltip: 'חיבור מחדש',
-                              onPressed: open,
-                              icon: const Icon(Icons.refresh),
-                            ),
-                            if (widget.type == 'series')
-                              IconButton(
-                                tooltip: 'פרק הבא אוטומטי',
-                                onPressed: () {
-                                  setState(() => autoNext = !autoNext);
-                                  showInfo();
-                                },
-                                icon: Icon(
-                                  Icons.playlist_play,
-                                  color: autoNext
-                                      ? accent
-                                      : Colors.grey,
+                            epgInfo(),
+                          ] else ...[
+                            if (archive) ...[
+                              const Text(
+                                'CATCH-UP',
+                                style: TextStyle(
+                                  color: accent,
+                                  fontWeight: FontWeight.bold,
                                 ),
                               ),
+                              Text(
+                                archiveProgram!.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              Text(
+                                '${epgTime(archiveProgram!.start)}'
+                                ' - ${epgTime(archiveProgram!.end)}',
+                              ),
+                              FilledButton.icon(
+                                onPressed: switching
+                                  ? null
+                                  : returnLive,
+                                icon: const Icon(Icons.live_tv),
+                                label: const Text('חזרה לשידור חי'),
+                              ),
+                            ],
+                            vodControls(),
                           ],
-                        ),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                if (live)
+                                  IconButton(
+                                    tooltip: 'ערוצים',
+                                    onPressed: channelList,
+                                    icon: const Icon(Icons.list),
+                                  ),
+                                if (live)
+                                  IconButton(
+                                    tooltip: 'לוח שידורים והקלטות',
+                                    onPressed: epgMenu,
+                                    icon: const Icon(
+                                      Icons.calendar_month,
+                                    ),
+                                  ),
+                                if (live)
+                                  IconButton(
+                                    tooltip: 'פרטי תוכנית',
+                                    onPressed: programDetails,
+                                    icon: const Icon(
+                                      Icons.info_outline,
+                                    ),
+                                  ),
+                                if (realtime &&
+                                    currentProgram != null &&
+                                    widget.api.canCatchup(
+                                      item,
+                                      currentProgram!,
+                                    ))
+                                  IconButton(
+                                    tooltip: 'צפייה מההתחלה',
+                                    onPressed: busy
+                                      ? null
+                                      : () {
+                                          final p = currentProgram;
+                                          if (p != null) {
+                                            startCatchup(p);
+                                          }
+                                        },
+                                    icon: const Icon(
+                                      Icons.restart_alt,
+                                      color: accent,
+                                    ),
+                                  ),
+                                IconButton(
+                                  tooltip: 'שמע',
+                                  onPressed: audioMenu,
+                                  icon: const Icon(Icons.audiotrack),
+                                ),
+                                IconButton(
+                                  tooltip: 'כתוביות',
+                                  onPressed: subtitleMenu,
+                                  icon: const Icon(Icons.subtitles),
+                                ),
+                                IconButton(
+                                  tooltip: 'גודל תמונה',
+                                  onPressed: resize,
+                                  icon: const Icon(Icons.aspect_ratio),
+                                ),
+                                IconButton(
+                                  tooltip: 'חיבור מחדש',
+                                  onPressed: open,
+                                  icon: const Icon(Icons.refresh),
+                                ),
+                                if (widget.type == 'series')
+                                  IconButton(
+                                    tooltip: 'פרק הבא אוטומטי',
+                                    onPressed: () {
+                                      setState(
+                                        () => autoNext = !autoNext,
+                                      );
+                                      showInfo();
+                                    },
+                                    icon: Icon(
+                                      Icons.playlist_play,
+                                      color: autoNext
+                                        ? accent
+                                        : Colors.grey,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
                 ),
               ),
