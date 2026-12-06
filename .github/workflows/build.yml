@@ -1,4 +1,5 @@
-name: Build IPTV APK
+
+name: Build IPTV Premium APK
 
 on: [workflow_dispatch, push]
 
@@ -21,39 +22,108 @@ jobs:
         with:
           channel: stable
 
+      - name: Verify Premium source
+        run: |
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Commit: $GITHUB_SHA"
+          grep -F "IPTV IL Premium" lib/main.dart
+          grep -F "onHorizontalDragEnd" lib/main.dart
+          grep -F "channelList" lib/main.dart
+          grep -F "epgMenu" lib/main.dart
+          wc -l lib/main.dart
+          sha256sum lib/main.dart
+
+      - name: Backup source
+        run: |
+          mkdir -p /tmp/iptv-source
+          cp -a lib /tmp/iptv-source/
+          cp pubspec.yaml /tmp/iptv-source/
+          sha256sum lib/main.dart > /tmp/source.sha256
+
       - name: Create Android project
         run: |
-          cp pubspec.yaml /tmp/pubspec.yaml
-          cp lib/main.dart /tmp/main.dart
-          flutter create --platforms=android --org com.iptvil --project-name iptv_il .
-          cp /tmp/pubspec.yaml pubspec.yaml
-          cp /tmp/main.dart lib/main.dart
+          flutter create --platforms=android --org com.iptvil --project-name iptv_il --no-pub .
+          cp -a /tmp/iptv-source/lib/. lib/
+          cp /tmp/iptv-source/pubspec.yaml pubspec.yaml
+
+      - name: Verify restored source
+        run: |
+          sha256sum -c /tmp/source.sha256
+          grep -F "IPTV IL Premium" lib/main.dart
+          grep -F "onHorizontalDragEnd" lib/main.dart
+          echo "Premium source verified"
 
       - name: Configure Android TV
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ns)
+
+          def attr(name):
+              return "{" + ns + "}" + name
+
           p = Path("android/app/src/main/AndroidManifest.xml")
-          s = p.read_text()
-          s = s.replace("<application", '''
-          <uses-permission android:name="android.permission.INTERNET"/>
-          <uses-feature android:name="android.software.leanback" android:required="false"/>
-          <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
-          <application android:usesCleartextTraffic="true" android:allowBackup="false"
-          ''', 1)
-          s = s.replace('android:label="iptv_il"', 'android:label="IPTV IL"')
-          s = s.replace('<category android:name="android.intent.category.LAUNCHER"/>', '<category android:name="android.intent.category.LAUNCHER"/><category android:name="android.intent.category.LEANBACK_LAUNCHER"/>')
-          p.write_text(s)
+          tree = ET.parse(p)
+          root = tree.getroot()
+
+          def ensure(tag, name, required=None):
+              for element in root.findall(tag):
+                  if element.get(attr("name")) == name:
+                      if required is not None:
+                          element.set(attr("required"), required)
+                      return
+              element = ET.Element(tag)
+              element.set(attr("name"), name)
+              if required is not None:
+                  element.set(attr("required"), required)
+              root.insert(0, element)
+
+          ensure("uses-permission", "android.permission.INTERNET")
+          ensure("uses-feature", "android.software.leanback", "false")
+          ensure("uses-feature", "android.hardware.touchscreen", "false")
+
+          app = root.find("application")
+          app.set(attr("label"), "IPTV IL Premium 4.0")
+          app.set(attr("usesCleartextTraffic"), "true")
+          app.set(attr("allowBackup"), "false")
+
+          for activity in app.findall("activity"):
+              for intent in activity.findall("intent-filter"):
+                  names = [
+                      x.get(attr("name"))
+                      for x in intent.findall("category")
+                  ]
+                  if "android.intent.category.LAUNCHER" in names:
+                      if "android.intent.category.LEANBACK_LAUNCHER" not in names:
+                          category = ET.SubElement(intent, "category")
+                          category.set(attr("name"), "android.intent.category.LEANBACK_LAUNCHER")
+
+          tree.write(p, encoding="utf-8", xml_declaration=True)
           PY
 
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Build APK
-        run: flutter build apk --release
+      - name: Final source verification
+        run: |
+          sha256sum -c /tmp/source.sha256
 
-      - name: Upload APK
+      - name: Build Premium APK
+        run: |
+          flutter build apk --release --target=lib/main.dart --build-name=4.0.1 --build-number=401
+
+      - name: Rename APK
+        run: |
+          mkdir -p release
+          cp build/app/outputs/flutter-apk/app-release.apk release/IPTV-IL-Premium-v4.0.1.apk
+          sha256sum release/IPTV-IL-Premium-v4.0.1.apk
+
+      - name: Upload Premium APK
         uses: actions/upload-artifact@v4
         with:
-          name: IPTV-IL-v3
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: IPTV-IL-Premium-v4.0.1
+          path: release/IPTV-IL-Premium-v4.0.1.apk
+          if-no-files-found: error
