@@ -1,0 +1,71 @@
+name: Build All-in-One iOS IPA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: 1. Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 2. Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: 3. Create iOS folder if missing
+        run: |
+          if [ ! -d "ios" ]; then
+            flutter create --platforms=ios .
+          fi
+
+      - name: 4. Auto-configure media_kit iOS & HTTP permissions
+        run: |
+          # הוספת ספריית הווידאו של media_kit ל-iOS אם קיימת גרסת אנדרואיד
+          if grep -q "media_kit_libs_android_video" pubspec.yaml && ! grep -q "media_kit_libs_ios_video" pubspec.yaml; then
+            flutter pub add media_kit_libs_ios_video
+          fi
+
+          # הוספת הרשאת NSAllowsArbitraryLoads לקובץ Info.plist עבור שידורי HTTP
+          PLIST="ios/Runner/Info.plist"
+          if [ -f "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" 2>/dev/null || true
+          fi
+
+      - name: 5. Install Flutter & CocoaPods dependencies
+        run: |
+          flutter pub get
+          cd ios && pod install --repo-update
+
+      - name: 6. Build iOS Release (No Codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: 7. Package into IPA file
+        run: |
+          TAG_NAME=${GITHUB_REF_NAME:-latest}
+          IPA_NAME="IPTV-IL-${TAG_NAME}-unsigned.ipa"
+          echo "IPA_NAME=$IPA_NAME" >> $GITHUB_ENV
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r -y "$IPA_NAME" Payload/
+
+      - name: 8. Upload IPA to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: ${{ env.IPA_NAME }}
+
+      - name: 9. Attach IPA to GitHub Release (if triggered by tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.IPA_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
