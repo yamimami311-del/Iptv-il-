@@ -1,8 +1,16 @@
-name: IPTV 4.3.1 - FIXED TEST
+name: IPTV IL Premium 4.3.1 - Build and Release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish signed APK to GitHub Releases'
+        required: true
+        type: boolean
+        default: false
   push:
+    tags:
+      - 'v*'
     branches:
       - 'test-4.3.1'
       - '4.3.1-test'
@@ -17,9 +25,13 @@ jobs:
     name: Build 4.3.1 FIXED
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Verify and extract uploaded source ZIP
         run: |
@@ -83,6 +95,7 @@ jobs:
           channel: stable
 
       - name: Read version and preserve source
+        id: version
         shell: bash
         run: |
           set -euo pipefail
@@ -90,6 +103,11 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
           echo "APP_VERSION=${VERSION%+*}" >> "$GITHUB_ENV"
           echo "APP_BUILD=${VERSION#*+}" >> "$GITHUB_ENV"
+          echo "app_version=${VERSION%+*}" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v${VERSION%+*}" ]]; then
+            echo "::error::Git tag must match pubspec.yaml version (v${VERSION%+*})."
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/iptv-source"
           cp -a lib test pubspec.yaml "$RUNNER_TEMP/iptv-source/"
           find lib test -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/iptv.sha256"
@@ -170,7 +188,9 @@ jobs:
           test -x "$APKSIGNER"
           echo "APKSIGNER=$APKSIGNER" >> "$GITHUB_ENV"
 
+      # Test branch pushes and manual runs without publishing retain the test APK.
       - name: Package test APK
+        if: github.ref_type != 'tag' && inputs.publish_release != true
         run: |
           mkdir -p release
           APK="release/IPTV-IL-Premium-v$APP_VERSION-TEST.apk"
@@ -179,9 +199,125 @@ jobs:
           sha256sum "$APK"
           echo "Test APK: signed with the runner debug key. This is not a stable update key."
 
-      - name: Upload APK
+      - name: Upload test APK
+        if: github.ref_type != 'tag' && inputs.publish_release != true
         uses: actions/upload-artifact@v4
         with:
           name: IPTV-IL-Premium-v${{ env.APP_VERSION }}-FIXED-TEST
           path: release/*.apk
           if-no-files-found: error
+
+      # Release signing: never silently fall back to the ephemeral debug key.
+      # Store the JKS/PKCS12 as base64 and its credentials in repository Secrets.
+      - name: Sign and verify production APK
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var}" ]]; then
+              echo "::error::Missing GitHub Secret: $var"
+              exit 1
+            fi
+          done
+          umask 077
+          KEY_DIR="$(mktemp -d "$RUNNER_TEMP/iptv-signing.XXXXXX")"
+          trap 'rm -rf "$KEY_DIR"' EXIT
+          KEYSTORE="$KEY_DIR/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          test -s "$KEYSTORE"
+
+          # Export the selected certificate and independently verify the final signer.
+          keytool -exportcert -keystore "$KEYSTORE" \
+            -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -file "$KEY_DIR/certificate.der"
+          EXPECTED_CERT="$(sha256sum "$KEY_DIR/certificate.der" | cut -d ' ' -f1)"
+
+          mkdir -p release
+          APK="release/IPTV-IL-Premium.apk"
+          "$APKSIGNER" sign --ks "$KEYSTORE" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$APK" build/app/outputs/flutter-apk/app-release.apk
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$KEY_DIR/verification.txt"
+          ACTUAL_CERT="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$KEY_DIR/verification.txt")"
+          SIGNER_COUNT="$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' "$KEY_DIR/verification.txt" || true)"
+          if [[ "$SIGNER_COUNT" != "1" || "${ACTUAL_CERT,,}" != "$EXPECTED_CERT" ]]; then
+            echo "::error::Production APK signing certificate mismatch."
+            exit 1
+          fi
+          (cd release && sha256sum IPTV-IL-Premium.apk > IPTV-IL-Premium.apk.sha256)
+          echo "Production APK signature verified."
+
+      - name: Upload signed APK
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPTV-IL-Premium-v${{ env.APP_VERSION }}-SIGNED
+          path: |
+            release/IPTV-IL-Premium.apk
+            release/IPTV-IL-Premium.apk.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish signed APK to GitHub Releases
+    needs: build-fixed
+    if: github.ref_type == 'tag' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: iptv-production-release
+      cancel-in-progress: false
+    steps:
+      - name: Download verified production APK
+        uses: actions/download-artifact@v4
+        with:
+          name: IPTV-IL-Premium-v${{ needs.build-fixed.outputs.app_version }}-SIGNED
+          path: release
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.build-fixed.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c IPTV-IL-Premium.apk.sha256)
+          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          TAG="v$APP_VERSION"
+
+          # Do not overwrite an existing release or attach a build to another commit.
+          TAG_REFS="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")"
+          if jq -e --arg ref "refs/tags/$TAG" 'any(.[]; .ref == $ref)' <<< "$TAG_REFS" >/dev/null; then
+            TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $TAG already points to a different commit. Use a new version."
+              exit 1
+            fi
+            TARGET_ARGS=(--verify-tag)
+          else
+            TARGET_ARGS=(--target "$GITHUB_SHA")
+          fi
+
+          gh release create "$TAG" \
+            release/IPTV-IL-Premium.apk \
+            release/IPTV-IL-Premium.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            "${TARGET_ARGS[@]}" \
+            --title "IPTV IL Premium $APP_VERSION" \
+            --notes "Signed Android / Android TV APK. Version $APP_VERSION." \
+            --latest
+
+          {
+            echo "### APK published"
+            echo "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/IPTV-IL-Premium.apk"
+          } >> "$GITHUB_STEP_SUMMARY"
