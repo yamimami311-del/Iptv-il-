@@ -1,0 +1,184 @@
+name: Build IPTV Premium APK - ZIP Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'test-4.3.1'
+      - '4.3.1-test'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify and extract uploaded source ZIP
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import zipfile
+
+          expected = "e0b01c43e20641fed108486f16c67ae7d91e9aa72b16f670f0f21e73f2bea5c8"
+          candidates = sorted(Path(".").glob("IPTV-IL-Premium-4.3.1-*.zip"))
+          matches = [p for p in candidates
+                     if hashlib.sha256(p.read_bytes()).hexdigest() == expected]
+          if len(matches) != 1:
+              raise SystemExit("Upload exactly one original IPTV-IL-Premium-4.3.1-source.zip (without modifying or re-zipping it).")
+          files = [
+              "lib/main.dart",
+              "pubspec.yaml",
+              "test/core_test.dart",
+              "branding/tv_banner.png",
+              "branding/iptv_icon.png",
+          ]
+          prefix = "IPTV-IL-Premium-4.3.1-source/"
+          with zipfile.ZipFile(matches[0]) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("Corrupt source ZIP")
+              for name in files:
+                  content = archive.read(prefix + name)
+                  target = Path(name)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(content)
+                  print("Extracted:", name)
+          print("Verified source ZIP:", matches[0].name)
+          PY
+
+      - name: Apply Flutter ListTileTheme compatibility fix
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("lib/main.dart")
+          source = p.read_text(encoding="utf-8")
+          old = "      listTileTheme: ListTileThemeData(\n        focusColor: accent.withOpacity(0.25),\n"
+          new = "      listTileTheme: ListTileThemeData(\n"
+          if source.count(old) != 1:
+              raise SystemExit("Unexpected source: ListTileThemeData patch did not match")
+          source = source.replace(old, new, 1)
+          # The global ThemeData focusColor is retained, as is the selected color.
+          source = source.replace("accent.withOpacity(", "accent.withValues(alpha: ")
+          p.write_text(source, encoding="utf-8")
+          print("Fixed unsupported ListTileThemeData.focusColor and updated accent opacity calls")
+          PY
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Read version and preserve source
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version: *//p' pubspec.yaml)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
+          echo "APP_VERSION=${VERSION%+*}" >> "$GITHUB_ENV"
+          echo "APP_BUILD=${VERSION#*+}" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/iptv-source"
+          cp -a lib test pubspec.yaml "$RUNNER_TEMP/iptv-source/"
+          find lib test -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/iptv.sha256"
+
+      - name: Create Android project
+        run: |
+          flutter create --platforms=android --org com.iptvil --project-name iptv_il --no-pub .
+          # Remove template tests (they reference the template MyApp).
+          rm -rf lib test
+          cp -a "$RUNNER_TEMP/iptv-source/lib" "$RUNNER_TEMP/iptv-source/test" .
+          cp "$RUNNER_TEMP/iptv-source/pubspec.yaml" pubspec.yaml
+          sha256sum -c "$RUNNER_TEMP/iptv.sha256"
+
+      - name: Configure Android TV
+        run: |
+          mkdir -p android/app/src/main/res/drawable-xhdpi
+          cp branding/tv_banner.png branding/iptv_icon.png android/app/src/main/res/drawable-xhdpi/
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ns)
+          def attr(name): return "{" + ns + "}" + name
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          tree = ET.parse(p)
+          root = tree.getroot()
+          def ensure(tag, name, required=None):
+              element = next((e for e in root.findall(tag)
+                              if e.get(attr("name")) == name), None)
+              if element is None:
+                  element = ET.Element(tag)
+                  element.set(attr("name"), name)
+                  root.insert(0, element)
+              if required is not None:
+                  element.set(attr("required"), required)
+          ensure("uses-permission", "android.permission.INTERNET")
+          ensure("uses-permission", "android.permission.ACCESS_NETWORK_STATE")
+          ensure("uses-feature", "android.software.leanback", "false")
+          ensure("uses-feature", "android.hardware.touchscreen", "false")
+          app = root.find("application")
+          app.set(attr("label"), "IPTV IL Premium")
+          app.set(attr("banner"), "@drawable/tv_banner")
+          app.set(attr("icon"), "@drawable/iptv_icon")
+          # Kept for compatibility with existing HTTP-only IPTV providers.
+          app.set(attr("usesCleartextTraffic"), "true")
+          app.set(attr("allowBackup"), "false")
+          app.set(attr("supportsRtl"), "true")
+          for activity in app.findall("activity"):
+              for intent in activity.findall("intent-filter"):
+                  names = [x.get(attr("name")) for x in intent.findall("category")]
+                  if "android.intent.category.LAUNCHER" in names and "android.intent.category.LEANBACK_LAUNCHER" not in names:
+                      ET.SubElement(intent, "category", {attr("name"): "android.intent.category.LEANBACK_LAUNCHER"})
+          tree.write(p, encoding="utf-8", xml_declaration=True)
+          PY
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Flutter source
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Run core tests
+        run: flutter test
+
+      - name: Build APK
+        run: |
+          flutter build apk --release --target=lib/main.dart \
+            --build-name="$APP_VERSION" --build-number="$APP_BUILD" \
+            --dart-define="APP_VERSION=$APP_VERSION"
+
+      - name: Locate Android signing tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$SDK"
+          APKSIGNER="$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          test -x "$APKSIGNER"
+          echo "APKSIGNER=$APKSIGNER" >> "$GITHUB_ENV"
+
+      - name: Package test APK
+        run: |
+          mkdir -p release
+          APK="release/IPTV-IL-Premium-v$APP_VERSION-TEST.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$APK"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          sha256sum "$APK"
+          echo "Test APK: signed with the runner debug key. This is not a stable update key."
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPTV-IL-Premium-v${{ env.APP_VERSION }}-test
+          path: release/*.apk
+          if-no-files-found: error
